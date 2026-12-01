@@ -1,0 +1,9 @@
+packages:
+  - apps/dashboard
+
+# RakUI is not published to npm yet. These MIT-licensed package tarballs are
+# vendored under vendor/rakui so public installs require no private registry access.
+overrides:
+  '@rakui/core': 'file:vendor/rakui/rakui-core-0.1.0.tgz'
+  '@rakui/icons': 'file:vendor/rakui/rakui-icons-0.1.0.tgz'
+  '@rakui/tokens': 'file:vendor/rakui/rakui-tokens-0.0.0.tgz'

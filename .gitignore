@@ -221,3 +221,29 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# NexusAI runtime and generated data
+node_modules/
+.env.*
+!.env.example
+*.sqlite
+*.sqlite3
+*.sqlite3-wal
+*.sqlite3-shm
+runtime/
+models/
+model-cache/
+benchmark-results/
+generated/
+*.gguf
+*.safetensors
+*.ckpt
+*.pt
+*.pth
+*.onnx
+*.log
+apps/dashboard/.next/
+apps/dashboard/*.tsbuildinfo
+apps/dashboard/out/
+apps/dashboard/next-env.d.ts
+apps/gateway/.venv/

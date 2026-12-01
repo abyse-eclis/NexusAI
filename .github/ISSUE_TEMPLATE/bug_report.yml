@@ -1,0 +1,24 @@
+name: Bug report
+description: Report a reproducible NexusAI issue
+title: "[Bug]: "
+body:
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behavior
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: Actual behavior and reproduction steps
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: NexusAI version / commit
+  - type: textarea
+    id: environment
+    attributes:
+      label: OS, hardware, and provider versions

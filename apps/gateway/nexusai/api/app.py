@@ -1,0 +1,1400 @@
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import itertools
+import json
+import secrets
+import time
+import uuid
+from contextlib import AsyncExitStack, asynccontextmanager
+from datetime import UTC, datetime, timedelta
+from typing import Any, Literal
+
+from fastapi import Depends, FastAPI, Header, HTTPException, Request, Response
+from fastapi.exceptions import RequestValidationError
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse, StreamingResponse
+from pydantic import BaseModel, ConfigDict, Field
+
+from nexusai.auth import Principal, RequestLimiter
+from nexusai.core.config import get_settings
+from nexusai.hardware.discovery import hardware_snapshot, live_metrics
+from nexusai.providers.comfyui import discover as discover_comfyui
+from nexusai.providers.ollama import OllamaProvider, ProviderError
+from nexusai.scheduler import ResourceScheduler, SchedulerError
+from nexusai.storage.database import connect, initialize
+
+settings = get_settings()
+db_path = settings.data_dir / "nexusai.sqlite3"
+ollama = OllamaProvider(settings.ollama_url, settings.inference_timeout_seconds)
+limiter = RequestLimiter()
+scheduler = ResourceScheduler(
+    settings.reserve_vram_mib,
+    settings.reserve_ram_mib,
+    settings.queue_timeout_seconds,
+    settings.scheduler_mode,
+)
+SESSION_COOKIE = "nexusai_session"
+SESSION_TTL_HOURS = 8
+_SHUTTING_DOWN = False
+
+
+class ReleasingStreamingResponse(StreamingResponse):
+    def __init__(self, content, stack: AsyncExitStack, **kwargs):
+        super().__init__(content, **kwargs)
+        self.stack = stack
+
+    async def __call__(self, scope, receive, send):
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            await self.stack.aclose()
+
+
+@asynccontextmanager
+async def lifespan(_: FastAPI):
+    global _SHUTTING_DOWN
+    _SHUTTING_DOWN = False
+    initialize(db_path)
+    with connect(db_path) as db:
+        stored = {
+            row["key"]: row["value"] for row in db.execute("SELECT key,value FROM app_settings")
+        }
+    if stored.get("scheduler_mode"):
+        settings.scheduler_mode = stored["scheduler_mode"]
+        scheduler.mode = settings.scheduler_mode
+    settings.reserve_vram_mib = int(stored.get("reserve_vram_mib", settings.reserve_vram_mib))
+    settings.reserve_ram_mib = int(stored.get("reserve_ram_mib", settings.reserve_ram_mib))
+    scheduler.reserve_vram_bytes = settings.reserve_vram_mib * 1024**2
+    scheduler.reserve_ram_bytes = settings.reserve_ram_mib * 1024**2
+    if not settings.admin_api_key:
+        key_file = settings.data_dir / "admin.key"
+        if not key_file.exists():
+            settings.data_dir.mkdir(parents=True, exist_ok=True)
+            key_file.write_text("nx_admin_" + secrets.token_urlsafe(32) + "\n")
+            key_file.chmod(0o600)
+        settings.admin_api_key = key_file.read_text().strip()
+    with connect(db_path) as db:
+        db.execute(
+            "UPDATE jobs SET status='Interrupted',error_code='gateway_restarted',completed_at=CURRENT_TIMESTAMP "
+            "WHERE status IN ('Pending','Waiting for resources','Loading model','Running')"
+        )
+        db.execute(
+            "UPDATE benchmark_runs SET status='Interrupted',error_code='gateway_restarted',completed_at=CURRENT_TIMESTAMP "
+            "WHERE status IN ('Pending','Waiting for resources','Running')"
+        )
+        db.execute("DELETE FROM web_sessions WHERE expires_at < ?", (_utc_iso(),))
+    worker = asyncio.create_task(_job_worker())
+    try:
+        yield
+    finally:
+        _SHUTTING_DOWN = True
+        worker.cancel()
+        await asyncio.gather(worker, return_exceptions=True)
+        active_jobs = list(_JOB_TASKS.values())
+        for task in active_jobs:
+            task.cancel()
+        if active_jobs:
+            await asyncio.gather(*active_jobs, return_exceptions=True)
+        with connect(db_path) as db:
+            db.execute(
+                "UPDATE jobs SET status='Interrupted',error_code='gateway_shutdown',completed_at=CURRENT_TIMESTAMP WHERE status IN ('Pending','Waiting for resources','Loading model','Running')"
+            )
+            db.execute(
+                "DELETE FROM jobs WHERE status IN ('Completed','Failed','Cancelled','Interrupted') AND completed_at < datetime('now','-30 days')"
+            )
+
+
+app = FastAPI(title="NexusAI Gateway", version="0.1.0-alpha", lifespan=lifespan)
+_BROWSER_ORIGINS = {"http://127.0.0.1:3000", "http://localhost:3000"}
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=sorted(_BROWSER_ORIGINS),
+    allow_credentials=True,
+    allow_methods=["GET", "POST", "PATCH", "DELETE"],
+    allow_headers=["Authorization", "Content-Type", "X-Request-ID", "Idempotency-Key"],
+)
+
+
+def _utc_iso(value: datetime | None = None) -> str:
+    return (value or datetime.now(UTC)).isoformat(timespec="seconds")
+
+
+def _hash(secret: str) -> str:
+    return hashlib.sha256(secret.encode()).hexdigest()
+
+
+def _openai_error(
+    code: str, message: str, error_type: str = "invalid_request_error"
+) -> dict[str, Any]:
+    return {"error": {"message": message, "type": error_type, "code": code, "param": None}}
+
+
+@app.middleware("http")
+async def limit_request_size(request: Request, call_next):
+    origin = request.headers.get("origin")
+    if (
+        request.method in {"POST", "PUT", "PATCH", "DELETE"}
+        and origin is not None
+        and origin not in _BROWSER_ORIGINS
+    ):
+        return JSONResponse(
+            {"detail": "Origin is not allowed for state-changing requests"}, status_code=403
+        )
+    size = request.headers.get("content-length")
+    if size and size.isdigit() and int(size) > settings.max_request_bytes:
+        if request.url.path.startswith("/v1/"):
+            return JSONResponse(
+                _openai_error(
+                    "request_too_large", "Request body exceeds the configured size limit"
+                ),
+                status_code=413,
+            )
+        return JSONResponse(
+            {"detail": "Request body exceeds the configured size limit"}, status_code=413
+        )
+    return await call_next(request)
+
+
+@app.exception_handler(HTTPException)
+async def http_error_handler(request: Request, exc: HTTPException):
+    if request.url.path.startswith("/v1/"):
+        codes = {
+            401: "authentication_error",
+            403: "permission_denied",
+            404: "model_not_found",
+            413: "request_too_large",
+            429: "rate_limit_exceeded",
+        }
+        code = codes.get(exc.status_code, "request_error")
+        message = str(exc.detail)
+        if isinstance(exc.detail, dict):
+            message = str(exc.detail.get("message", "Request failed"))
+            code = str(exc.detail.get("code", code))
+        return JSONResponse(
+            _openai_error(code, message), status_code=exc.status_code, headers=exc.headers
+        )
+    return JSONResponse({"detail": exc.detail}, status_code=exc.status_code, headers=exc.headers)
+
+
+@app.exception_handler(RequestValidationError)
+async def validation_error_handler(request: Request, exc: RequestValidationError):
+    if request.url.path.startswith("/v1/"):
+        return JSONResponse(
+            _openai_error("invalid_request_error", "Request validation failed"), status_code=422
+        )
+    return JSONResponse({"detail": exc.errors()}, status_code=422)
+
+
+async def authenticate(
+    request: Request,
+    authorization: str | None = Header(default=None),
+) -> Principal:
+    if authorization and authorization.startswith("Bearer "):
+        token = authorization[7:].strip()
+        if settings.admin_api_key and secrets.compare_digest(token, settings.admin_api_key):
+            return Principal(
+                "bootstrap-admin",
+                frozenset({"admin", "inference"}),
+                requests_per_minute=10000,
+                concurrency_limit=2,
+            )
+        if settings.inference_api_key and secrets.compare_digest(token, settings.inference_api_key):
+            return Principal(
+                "bootstrap-inference",
+                frozenset({"inference"}),
+                requests_per_minute=settings.default_requests_per_minute,
+                concurrency_limit=1,
+            )
+        if not token:
+            raise HTTPException(401, "Invalid API key")
+        with connect(db_path) as db:
+            row = db.execute(
+                "SELECT k.id,k.scopes,k.application_id,k.expires_at,k.requests_per_minute,k.concurrency_limit,"
+                "a.enabled,a.requests_per_minute AS app_rpm,a.concurrency_limit AS app_concurrency "
+                "FROM api_keys k LEFT JOIN applications a ON a.id=k.application_id "
+                "WHERE k.secret_hash=? AND k.revoked=0",
+                (_hash(token),),
+            ).fetchone()
+            if row:
+                if row["expires_at"] and row["expires_at"] <= _utc_iso():
+                    raise HTTPException(401, "API key expired")
+                if row["application_id"] and not row["enabled"]:
+                    raise HTTPException(403, "Application is disabled")
+                db.execute(
+                    "UPDATE api_keys SET last_used_at=CURRENT_TIMESTAMP WHERE id=?", (row["id"],)
+                )
+                rpm = min(row["requests_per_minute"], row["app_rpm"] or row["requests_per_minute"])
+                concurrency = min(
+                    row["concurrency_limit"], row["app_concurrency"] or row["concurrency_limit"]
+                )
+                return Principal(
+                    row["id"],
+                    frozenset(row["scopes"].split(",")),
+                    row["application_id"],
+                    rpm,
+                    concurrency,
+                )
+    else:
+        token = request.cookies.get(SESSION_COOKIE, "")
+        if token:
+            with connect(db_path) as db:
+                row = db.execute(
+                    "SELECT scopes,expires_at FROM web_sessions WHERE token_hash=?", (_hash(token),)
+                ).fetchone()
+                if row and row["expires_at"] > _utc_iso():
+                    return Principal(
+                        "web-session",
+                        frozenset(row["scopes"].split(",")),
+                        requests_per_minute=10000,
+                        concurrency_limit=2,
+                    )
+    raise HTTPException(401, "Bearer API key or authenticated session required")
+
+
+async def require_admin(principal: Principal = Depends(authenticate)) -> Principal:
+    if "admin" not in principal.scopes:
+        raise HTTPException(403, "Admin permission required")
+    return principal
+
+
+async def require_inference(principal: Principal = Depends(authenticate)) -> Principal:
+    if "inference" not in principal.scopes and "admin" not in principal.scopes:
+        raise HTTPException(403, "Inference permission required")
+    return principal
+
+
+def _request_id(request: Request) -> str:
+    supplied = request.headers.get("X-Request-ID", "")
+    return (
+        supplied[:128]
+        if supplied and all(ch.isalnum() or ch in "._-" for ch in supplied)
+        else str(uuid.uuid4())
+    )
+
+
+def _model_list(provider: dict[str, Any]) -> list[dict[str, Any]]:
+    loaded = {item.get("name") or item.get("model") for item in provider.get("loaded_models", [])}
+    models = []
+    for item in provider.get("models", []):
+        native = item.get("name", "")
+        models.append(
+            {
+                "id": native,
+                "object": "model",
+                "owned_by": "ollama",
+                "size_bytes": item.get("size"),
+                "details": item.get("details", {}),
+                "capabilities": item.get("capabilities", []),
+                "status": "loaded" if native in loaded else "installed",
+            }
+        )
+    return models
+
+
+async def _connected_provider() -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    status = await ollama.status()
+    if status.get("status") != "connected":
+        raise ProviderError("provider_unavailable", "Ollama is not available", 503)
+    return status, _model_list(status)
+
+
+@app.exception_handler(ProviderError)
+async def provider_error_handler(_: Request, exc: ProviderError):
+    return JSONResponse(
+        _openai_error(exc.code, str(exc), "provider_error"), status_code=exc.status_code
+    )
+
+
+@app.exception_handler(SchedulerError)
+async def scheduler_error_handler(request: Request, exc: SchedulerError):
+    detail = {"code": exc.code, "message": str(exc)}
+    if exc.admission:
+        detail["resources"] = {
+            "estimated_vram_bytes": exc.admission.estimated_vram_bytes,
+            "available_vram_bytes": exc.admission.available_vram_bytes,
+            "available_ram_bytes": exc.admission.available_ram_bytes,
+            "non_free_vram_bytes": exc.admission.non_free_vram_bytes,
+        }
+    if request.url.path.startswith("/v1/"):
+        return JSONResponse(
+            _openai_error(exc.code, str(exc), "resource_error"),
+            status_code=503,
+            headers={"Retry-After": "5"},
+        )
+    return JSONResponse({"detail": detail}, status_code=503, headers={"Retry-After": "5"})
+
+
+@app.get("/health")
+async def health():
+    return {"status": "ok", "version": app.version}
+
+
+@app.get("/ready")
+async def ready():
+    return {"status": "ready", "database": db_path.exists()}
+
+
+@app.post("/api/v1/auth/session", status_code=200)
+async def create_web_session(
+    request: Request, response: Response, _: Principal = Depends(require_admin)
+):
+    token = "nx_session_" + secrets.token_urlsafe(32)
+    expires = _utc_iso(datetime.now(UTC) + timedelta(hours=SESSION_TTL_HOURS))
+    with connect(db_path) as db:
+        db.execute(
+            "INSERT INTO web_sessions(token_hash,scopes,expires_at) VALUES(?,?,?)",
+            (_hash(token), "admin,inference", expires),
+        )
+    response.set_cookie(
+        SESSION_COOKIE,
+        token,
+        max_age=SESSION_TTL_HOURS * 3600,
+        httponly=True,
+        secure=request.url.scheme == "https",
+        samesite="strict",
+        path="/",
+    )
+    response.headers["Cache-Control"] = "no-store"
+    return {"authenticated": True, "expires_at": expires}
+
+
+@app.delete("/api/v1/auth/session", status_code=200)
+async def delete_web_session(
+    request: Request, response: Response, _: Principal = Depends(require_admin)
+):
+    token = request.cookies.get(SESSION_COOKIE, "")
+    if token:
+        with connect(db_path) as db:
+            db.execute("DELETE FROM web_sessions WHERE token_hash=?", (_hash(token),))
+    response.delete_cookie(SESSION_COOKIE, path="/", httponly=True, samesite="strict")
+    return {"authenticated": False}
+
+
+@app.get("/api/v1/system/hardware")
+async def system_hardware(_: Principal = Depends(require_admin)):
+    return hardware_snapshot()
+
+
+@app.get("/api/v1/system/resources")
+async def system_resources(_: Principal = Depends(require_admin)):
+    data = live_metrics()
+    return {
+        **data,
+        "scheduler": {
+            "mode": scheduler.mode,
+            "active": scheduler.active_count,
+            "waiting": scheduler.waiting_count,
+            "max_concurrent": 1,
+            "ownership": "NexusAI tracks only its own in-flight requests",
+        },
+    }
+
+
+@app.get("/api/v1/providers")
+async def list_providers(_: Principal = Depends(require_admin)):
+    return {"data": [await ollama.status()]}
+
+
+@app.get("/api/v1/providers/comfyui")
+async def comfyui_status(port: int = 8188, _: Principal = Depends(require_admin)):
+    if not 1 <= port <= 65535:
+        raise HTTPException(422, "Invalid local port")
+    return await discover_comfyui(port)
+
+
+@app.get("/api/v1/assets")
+async def generated_assets(principal: Principal = Depends(require_inference)):
+    with connect(db_path) as db:
+        if "admin" in principal.scopes:
+            rows = db.execute("SELECT id,job_id,model,mime_type,width,height,size_bytes,created_at FROM generated_assets ORDER BY created_at DESC LIMIT 100").fetchall()
+        else:
+            rows = db.execute("SELECT id,job_id,model,mime_type,width,height,size_bytes,created_at FROM generated_assets WHERE application_id IS ? ORDER BY created_at DESC LIMIT 100", (principal.application_id,)).fetchall()
+    return {"data": [dict(row) for row in rows]}
+
+
+@app.get("/api/v1/assets/{asset_id}")
+async def get_generated_asset(asset_id: str, principal: Principal = Depends(require_inference)):
+    with connect(db_path) as db:
+        row = db.execute("SELECT * FROM generated_assets WHERE id=?", (asset_id,)).fetchone()
+    if not row or ("admin" not in principal.scopes and row["application_id"] != principal.application_id):
+        raise HTTPException(404, "Asset not found")
+    root = (settings.data_dir / "generated-assets").resolve()
+    path = (root / row["relative_path"]).resolve()
+    if root not in path.parents or not path.is_file():
+        raise HTTPException(404, "Asset not found")
+    from fastapi.responses import FileResponse
+    return FileResponse(path, media_type=row["mime_type"], filename=f"{asset_id}.png")
+
+
+@app.delete("/api/v1/assets/{asset_id}")
+async def delete_generated_asset(asset_id: str, principal: Principal = Depends(require_inference)):
+    with connect(db_path) as db:
+        row = db.execute("SELECT * FROM generated_assets WHERE id=?", (asset_id,)).fetchone()
+        if not row or ("admin" not in principal.scopes and row["application_id"] != principal.application_id):
+            raise HTTPException(404, "Asset not found")
+        db.execute("DELETE FROM generated_assets WHERE id=?", (asset_id,))
+    root = (settings.data_dir / "generated-assets").resolve()
+    path = (root / row["relative_path"]).resolve()
+    if root in path.parents and path.is_file():
+        path.unlink()
+    return {"id": asset_id, "deleted": True}
+
+
+@app.post("/api/v1/providers/ollama/test")
+async def test_ollama(_: Principal = Depends(require_admin)):
+    status = await ollama.status()
+    return {
+        "status": status.get("status"),
+        "version": status.get("version"),
+        "model_count": len(status.get("models", [])),
+    }
+
+
+@app.get("/api/v1/models")
+async def registry_models(_: Principal = Depends(require_admin)):
+    status, models = await _connected_provider()
+    with connect(db_path) as db:
+        aliases = db.execute("SELECT alias,provider,native_model FROM aliases").fetchall()
+    return {"provider": status["id"], "data": models, "aliases": [dict(row) for row in aliases]}
+
+
+@app.get("/v1/models")
+async def public_models(principal: Principal = Depends(require_inference)):
+    await limiter.consume(principal)
+    status, models = await _connected_provider()
+    with connect(db_path) as db:
+        for row in db.execute("SELECT alias,native_model FROM aliases"):
+            models.append(
+                {
+                    "id": row["alias"],
+                    "object": "model",
+                    "owned_by": "nexusai",
+                    "native_model": row["native_model"],
+                    "status": "installed",
+                }
+            )
+    return {"object": "list", "data": models, "provider": status["id"]}
+
+
+class ChatRequest(BaseModel):
+    model_config = ConfigDict(extra="allow", str_max_length=1_000_000)
+    model: str = Field(min_length=1, max_length=200)
+    messages: list[dict[str, Any]] = Field(min_length=1, max_length=2048)
+    stream: bool = False
+    temperature: float | None = Field(default=None, ge=0, le=2)
+    max_tokens: int | None = Field(default=None, ge=1, le=8192)
+    top_p: float | None = Field(default=None, ge=0, le=1)
+    presence_penalty: float | None = Field(default=None, ge=-2, le=2)
+    frequency_penalty: float | None = Field(default=None, ge=-2, le=2)
+    stop: str | list[str] | None = None
+    seed: int | None = None
+    tools: list[dict[str, Any]] | None = None
+    tool_choice: str | dict[str, Any] | None = None
+    response_format: dict[str, Any] | None = None
+    stream_options: dict[str, Any] | None = None
+    think: bool | None = None
+
+
+async def resolve_model(name: str) -> tuple[str, dict[str, Any]]:
+    with connect(db_path) as db:
+        row = db.execute("SELECT native_model FROM aliases WHERE alias=?", (name,)).fetchone()
+    native = row["native_model"] if row else name
+    _, models = await _connected_provider()
+    model = next((item for item in models if item["id"] == native), None)
+    if not model:
+        raise HTTPException(
+            404, {"code": "model_not_found", "message": f"Model '{name}' is not installed"}
+        )
+    return native, model
+
+
+def _record_usage(
+    principal: Principal,
+    model: str,
+    status: int,
+    started: float,
+    usage: dict[str, Any] | None = None,
+) -> None:
+    try:
+        with connect(db_path) as db:
+            db.execute(
+                "INSERT INTO api_usage(key_id,application_id,model,status_code,latency_ms,prompt_tokens,completion_tokens) VALUES(?,?,?,?,?,?,?)",
+                (
+                    principal.id if principal.id.startswith("key_") else None,
+                    principal.application_id,
+                    model,
+                    status,
+                    (time.perf_counter() - started) * 1000,
+                    usage.get("prompt_tokens") if usage else None,
+                    usage.get("completion_tokens") if usage else None,
+                ),
+            )
+    except Exception:
+        # Usage metadata must never turn a successful inference into a failed response.
+        return
+
+
+@app.post("/v1/chat/completions")
+async def chat_completions(
+    body: ChatRequest, request: Request, principal: Principal = Depends(require_inference)
+):
+    request_id = _request_id(request)
+    native, model_info = await resolve_model(body.model)
+    if body.tools and "tools" not in model_info.get("capabilities", []):
+        raise HTTPException(
+            400,
+            {
+                "code": "tools_unsupported",
+                "message": "The selected model does not declare tool support",
+            },
+        )
+    payload = body.model_dump(exclude_none=True)
+    payload["model"] = native
+    started = time.perf_counter()
+    loaded = model_info.get("status") == "loaded"
+    if body.stream:
+        stack = AsyncExitStack()
+        try:
+            await stack.enter_async_context(limiter.request(principal))
+            await stack.enter_async_context(scheduler.reserve(request_id, model_info, loaded))
+        except BaseException:
+            await stack.aclose()
+            raise
+
+        async def stream():
+            outcome = 200
+            try:
+                async for chunk in ollama.chat_stream(payload):
+                    yield chunk
+            except asyncio.CancelledError:
+                outcome = 499
+                raise
+            except HTTPException as exc:
+                outcome = exc.status_code
+                yield f"data: {json.dumps(_openai_error('request_rejected', str(exc.detail)))}\n\n".encode()
+                yield b"data: [DONE]\n\n"
+            except SchedulerError as exc:
+                outcome = 503
+                yield f"data: {json.dumps(_openai_error(exc.code, str(exc), 'server_error'))}\n\n".encode()
+                yield b"data: [DONE]\n\n"
+            except ProviderError as exc:
+                outcome = exc.status_code
+                yield f"data: {json.dumps(_openai_error(exc.code, str(exc), 'provider_error'))}\n\n".encode()
+                yield b"data: [DONE]\n\n"
+            finally:
+                _record_usage(principal, body.model, outcome, started)
+
+        return ReleasingStreamingResponse(
+            stream(), stack,
+            media_type="text/event-stream",
+            headers={
+                "X-Request-ID": request_id,
+                "Cache-Control": "no-cache",
+                "X-Accel-Buffering": "no",
+            },
+        )
+    usage = None
+    status_code = 200
+    try:
+        async with limiter.request(principal):
+            async with scheduler.reserve(request_id, model_info, loaded):
+                result = await asyncio.wait_for(
+                    ollama.chat_completion(payload), timeout=settings.inference_timeout_seconds + 1
+                )
+        usage = result.get("usage") if isinstance(result.get("usage"), dict) else None
+        result["model"] = body.model
+        return JSONResponse(result, headers={"X-Request-ID": request_id})
+    except TimeoutError as exc:
+        status_code = 504
+        raise HTTPException(
+            504,
+            {"code": "inference_timeout", "message": "Inference timed out"},
+            headers={"X-Request-ID": request_id},
+        ) from exc
+    except (ProviderError, SchedulerError, HTTPException) as exc:
+        status_code = exc.status_code if isinstance(exc, (ProviderError, HTTPException)) else 503
+        raise
+    finally:
+        _record_usage(principal, body.model, status_code, started, usage)
+
+
+class AliasRequest(BaseModel):
+    alias: str = Field(min_length=1, max_length=100, pattern=r"^[a-zA-Z0-9._-]+$")
+    model: str = Field(min_length=1, max_length=200)
+
+
+@app.post("/api/v1/aliases", status_code=201)
+async def create_alias(body: AliasRequest, _: Principal = Depends(require_admin)):
+    _, models = await _connected_provider()
+    if body.model not in {model["id"] for model in models}:
+        raise HTTPException(404, "Target model is not installed")
+    with connect(db_path) as db:
+        db.execute(
+            "INSERT INTO aliases(alias,provider,native_model) VALUES(?,?,?) ON CONFLICT(alias) DO UPDATE SET provider=excluded.provider,native_model=excluded.native_model",
+            (body.alias, "ollama", body.model),
+        )
+    return {"alias": body.alias, "provider": "ollama", "model": body.model}
+
+
+@app.delete("/api/v1/aliases/{alias}")
+async def delete_alias(alias: str, _: Principal = Depends(require_admin)):
+    with connect(db_path) as db:
+        cursor = db.execute("DELETE FROM aliases WHERE alias=?", (alias,))
+    if cursor.rowcount == 0:
+        raise HTTPException(404, "Alias not found")
+    return {"alias": alias, "deleted": True}
+
+
+class ApplicationRequest(BaseModel):
+    name: str = Field(min_length=1, max_length=120)
+    description: str = Field(default="", max_length=500)
+    priority: int = Field(default=0, ge=0, le=100)
+    requests_per_minute: int = Field(default=60, ge=1, le=10000)
+    concurrency_limit: int = Field(default=1, ge=1, le=16)
+
+
+@app.post("/api/v1/applications", status_code=201)
+async def create_application(body: ApplicationRequest, _: Principal = Depends(require_admin)):
+    app_id = "app_" + uuid.uuid4().hex[:16]
+    with connect(db_path) as db:
+        db.execute(
+            "INSERT INTO applications(id,name,description,priority,requests_per_minute,concurrency_limit) VALUES(?,?,?,?,?,?)",
+            (
+                app_id,
+                body.name,
+                body.description,
+                body.priority,
+                body.requests_per_minute,
+                body.concurrency_limit,
+            ),
+        )
+    return {"id": app_id, **body.model_dump(), "enabled": True}
+
+
+@app.get("/api/v1/applications")
+async def applications(_: Principal = Depends(require_admin)):
+    with connect(db_path) as db:
+        return {
+            "data": [
+                dict(row)
+                for row in db.execute("SELECT * FROM applications ORDER BY created_at DESC")
+            ]
+        }
+
+
+@app.patch("/api/v1/applications/{application_id}")
+async def update_application(
+    application_id: str,
+    enabled: bool | None = None,
+    priority: int | None = None,
+    _: Principal = Depends(require_admin),
+):
+    changes = {}
+    if enabled is not None:
+        changes["enabled"] = int(enabled)
+    if priority is not None:
+        if not 0 <= priority <= 100:
+            raise HTTPException(422, "Priority must be between 0 and 100")
+        changes["priority"] = priority
+    if not changes:
+        raise HTTPException(422, "No application settings supplied")
+    with connect(db_path) as db:
+        db.execute(
+            "UPDATE applications SET " + ",".join(f"{key}=?" for key in changes) + " WHERE id=?",
+            (*changes.values(), application_id),
+        )
+        row = db.execute(
+            "SELECT id,name,enabled,priority FROM applications WHERE id=?", (application_id,)
+        ).fetchone()
+    if not row:
+        raise HTTPException(404, "Application not found")
+    return dict(row)
+
+
+class KeyRequest(BaseModel):
+    label: str = Field(min_length=1, max_length=100)
+    application_id: str | None = None
+    scopes: list[str] = ["inference"]
+    expires_in_days: int | None = Field(default=None, ge=1, le=3650)
+    requests_per_minute: int = Field(default=60, ge=1, le=10000)
+    concurrency_limit: int = Field(default=1, ge=1, le=16)
+
+
+def _issue_key(db, body: KeyRequest, key_id: str | None = None):
+    token = "nx_" + secrets.token_urlsafe(32)
+    key_id = key_id or "key_" + uuid.uuid4().hex[:16]
+    expires = (
+        _utc_iso(datetime.now(UTC) + timedelta(days=body.expires_in_days))
+        if body.expires_in_days
+        else None
+    )
+    db.execute(
+        "INSERT INTO api_keys(id,application_id,label,prefix,secret_hash,scopes,expires_at,requests_per_minute,concurrency_limit) VALUES(?,?,?,?,?,?,?,?,?)",
+        (
+            key_id,
+            body.application_id,
+            body.label,
+            token[:10],
+            _hash(token),
+            ",".join(body.scopes),
+            expires,
+            body.requests_per_minute,
+            body.concurrency_limit,
+        ),
+    )
+    return {
+        "id": key_id,
+        "prefix": token[:10],
+        "api_key": token,
+        "expires_at": expires,
+        "warning": "Copy this key now; it will not be shown again.",
+    }
+
+
+@app.post("/api/v1/keys", status_code=201)
+async def create_key(body: KeyRequest, _: Principal = Depends(require_admin)):
+    allowed = {"inference", "admin"}
+    if not body.scopes or set(body.scopes) - allowed:
+        raise HTTPException(422, "Scopes must be inference and/or admin")
+    if body.application_id and "admin" in body.scopes:
+        raise HTTPException(422, "Application keys cannot have admin scope")
+    with connect(db_path) as db:
+        if (
+            body.application_id
+            and not db.execute(
+                "SELECT 1 FROM applications WHERE id=?", (body.application_id,)
+            ).fetchone()
+        ):
+            raise HTTPException(404, "Application not found")
+        return _issue_key(db, body)
+
+
+@app.post("/api/v1/keys/{key_id}/rotate", status_code=201)
+async def rotate_key(key_id: str, _: Principal = Depends(require_admin)):
+    with connect(db_path) as db:
+        row = db.execute(
+            "SELECT label,application_id,scopes,expires_at,requests_per_minute,concurrency_limit FROM api_keys WHERE id=? AND revoked=0",
+            (key_id,),
+        ).fetchone()
+        if not row:
+            raise HTTPException(404, "Active API key not found")
+        db.execute("UPDATE api_keys SET revoked=1 WHERE id=?", (key_id,))
+        days = None
+        if row["expires_at"]:
+            remaining = datetime.fromisoformat(row["expires_at"]) - datetime.now(UTC)
+            days = max(1, remaining.days)
+        body = KeyRequest(
+            label=row["label"],
+            application_id=row["application_id"],
+            scopes=row["scopes"].split(","),
+            expires_in_days=days,
+            requests_per_minute=row["requests_per_minute"],
+            concurrency_limit=row["concurrency_limit"],
+        )
+        return _issue_key(db, body)
+
+
+@app.get("/api/v1/keys")
+async def keys(_: Principal = Depends(require_admin)):
+    with connect(db_path) as db:
+        return {
+            "data": [
+                dict(row)
+                for row in db.execute(
+                    "SELECT id,application_id,label,prefix,scopes,revoked,expires_at,requests_per_minute,concurrency_limit,created_at,last_used_at FROM api_keys ORDER BY created_at DESC"
+                )
+            ]
+        }
+
+
+@app.delete("/api/v1/keys/{key_id}")
+async def revoke_key(key_id: str, _: Principal = Depends(require_admin)):
+    with connect(db_path) as db:
+        cursor = db.execute("UPDATE api_keys SET revoked=1 WHERE id=?", (key_id,))
+    if cursor.rowcount == 0:
+        raise HTTPException(404, "API key not found")
+    return {"id": key_id, "revoked": True}
+
+
+class JobRequest(BaseModel):
+    model: str = Field(min_length=1, max_length=200)
+    messages: list[dict[str, Any]] = Field(min_length=1, max_length=2048)
+    temperature: float | None = Field(default=None, ge=0, le=2)
+    max_tokens: int = Field(default=256, ge=1, le=8192)
+    priority: int = Field(default=0, ge=0, le=100)
+    context_length: int = Field(default=512, ge=256, le=8192)
+    think: bool = False
+
+
+@app.get("/api/v1/jobs")
+async def jobs(principal: Principal = Depends(require_inference)):
+    with connect(db_path) as db:
+        query = "SELECT id,status,provider,model,priority,job_type,created_at,started_at,completed_at,progress,error_code,retry_count,result_metadata FROM jobs"
+        if "admin" not in principal.scopes:
+            if principal.application_id:
+                query += " WHERE application_id=?"
+                rows = db.execute(
+                    query + " ORDER BY created_at DESC LIMIT 100", (principal.application_id,)
+                )
+            else:
+                query += " WHERE owner_key_id=?"
+                rows = db.execute(query + " ORDER BY created_at DESC LIMIT 100", (principal.id,))
+        else:
+            rows = db.execute(query + " ORDER BY created_at DESC LIMIT 100")
+        return {"data": [dict(row) for row in rows]}
+
+
+@app.post("/api/v1/jobs", status_code=202)
+async def create_job(
+    body: JobRequest, request: Request, principal: Principal = Depends(require_inference)
+):
+    await limiter.consume(principal)
+    status, models = await _connected_provider()
+    native_model, model_info = await resolve_model(body.model)
+    idempotency = request.headers.get("Idempotency-Key")
+    if idempotency and (
+        len(idempotency) > 128 or not all(c.isalnum() or c in "._-" for c in idempotency)
+    ):
+        raise HTTPException(400, "Invalid Idempotency-Key")
+    job_id = "job_" + uuid.uuid4().hex
+    with connect(db_path) as db:
+        active = db.execute(
+            "SELECT count(*) FROM jobs WHERE status IN ('Pending','Waiting for resources','Running')"
+        ).fetchone()[0]
+        if active >= settings.max_jobs:
+            raise HTTPException(429, "Job queue is full")
+        if idempotency:
+            existing = db.execute(
+                "SELECT id,status FROM jobs WHERE application_id IS ? AND idempotency_key=?",
+                (principal.application_id, idempotency),
+            ).fetchone()
+            if existing:
+                return {
+                    "id": existing["id"],
+                    "status": existing["status"],
+                    "idempotent_replay": True,
+                }
+        db.execute(
+            "INSERT INTO jobs(id,status,provider,model,application_id,priority,job_type,idempotency_key,progress,owner_key_id) VALUES(?,?,?,?,?,?,?,?,?,?)",
+            (
+                job_id,
+                "Pending",
+                status["id"],
+                body.model,
+                principal.application_id,
+                body.priority,
+                "chat",
+                idempotency,
+                0,
+                principal.id if principal.id.startswith("key_") else None,
+            ),
+        )
+        _JOB_PAYLOADS[job_id] = {
+            "principal": principal,
+            "model": native_model,
+            "model_info": model_info,
+            "payload": body.model_dump(),
+        }
+        try:
+            _JOB_QUEUE.put_nowait((-body.priority, next(_JOB_SEQUENCE), job_id))
+        except asyncio.QueueFull as exc:
+            _JOB_PAYLOADS.pop(job_id, None)
+            db.execute("DELETE FROM jobs WHERE id=?", (job_id,))
+            raise HTTPException(429, "Job queue is full") from exc
+    return {"id": job_id, "status": "Pending", "model": body.model}
+
+
+_JOB_TASKS: dict[str, asyncio.Task] = {}
+_JOB_PAYLOADS: dict[str, dict[str, Any]] = {}
+_JOB_QUEUE: asyncio.PriorityQueue[tuple[int, int, str]] = asyncio.PriorityQueue(settings.max_jobs)
+_JOB_SEQUENCE = itertools.count()
+_BENCHMARK_TASKS: dict[str, asyncio.Task] = {}
+
+
+async def _job_worker():
+    while True:
+        _, _, job_id = await _JOB_QUEUE.get()
+        try:
+            item = _JOB_PAYLOADS.get(job_id)
+            if item is None:
+                continue
+            task = asyncio.create_task(
+                _run_job(
+                    job_id, item["principal"], item["model"], item["model_info"], item["payload"]
+                )
+            )
+            _JOB_TASKS[job_id] = task
+            await task
+        except asyncio.CancelledError:
+            running = _JOB_TASKS.get(job_id)
+            if running and not running.done():
+                running.cancel()
+                await asyncio.gather(running, return_exceptions=True)
+            raise
+        finally:
+            _JOB_QUEUE.task_done()
+
+
+async def _run_job(
+    job_id: str,
+    principal: Principal,
+    requested_model: str,
+    model_info: dict[str, Any],
+    payload: dict[str, Any],
+):
+    started = time.perf_counter()
+    try:
+        with connect(db_path) as db:
+            db.execute(
+                "UPDATE jobs SET status='Waiting for resources',started_at=CURRENT_TIMESTAMP,progress=0.1 WHERE id=?",
+                (job_id,),
+            )
+        native = model_info["id"]
+        async with limiter.request(principal, wait=True, timeout=settings.queue_timeout_seconds):
+            async with scheduler.reserve(job_id, model_info, model_info.get("status") == "loaded"):
+                with connect(db_path) as db:
+                    db.execute(
+                        "UPDATE jobs SET status='Running',progress=0.25 WHERE id=?", (job_id,)
+                    )
+                result = await asyncio.wait_for(
+                    ollama.chat_completion({**payload, "model": native}),
+                    timeout=settings.inference_timeout_seconds,
+                )
+        usage = result.get("usage") if isinstance(result.get("usage"), dict) else {}
+        metadata = {
+            "usage": usage,
+            "latency_ms": round((time.perf_counter() - started) * 1000, 2),
+            "finish_reason": (result.get("choices") or [{}])[0].get("finish_reason"),
+        }
+        with connect(db_path) as db:
+            db.execute(
+                "UPDATE jobs SET status='Completed',progress=1,completed_at=CURRENT_TIMESTAMP,result_metadata=? WHERE id=?",
+                (json.dumps(metadata), job_id),
+            )
+    except asyncio.CancelledError:
+        with connect(db_path) as db:
+            status = "Interrupted" if _SHUTTING_DOWN else "Cancelled"
+            code = "gateway_shutdown" if _SHUTTING_DOWN else "cancelled"
+            db.execute(
+                "UPDATE jobs SET status=?,completed_at=CURRENT_TIMESTAMP,error_code=? WHERE id=?",
+                (status, code, job_id),
+            )
+        raise
+    except SchedulerError as exc:
+        with connect(db_path) as db:
+            db.execute(
+                "UPDATE jobs SET status='Failed',completed_at=CURRENT_TIMESTAMP,error_code=? WHERE id=?",
+                (exc.code, job_id),
+            )
+    except ProviderError as exc:
+        with connect(db_path) as db:
+            db.execute(
+                "UPDATE jobs SET status='Failed',completed_at=CURRENT_TIMESTAMP,error_code=? WHERE id=?",
+                (exc.code, job_id),
+            )
+    except Exception:
+        with connect(db_path) as db:
+            db.execute(
+                "UPDATE jobs SET status='Failed',completed_at=CURRENT_TIMESTAMP,error_code='inference_failed' WHERE id=?",
+                (job_id,),
+            )
+    finally:
+        _JOB_TASKS.pop(job_id, None)
+        _JOB_PAYLOADS.pop(job_id, None)
+
+
+@app.get("/api/v1/jobs/{job_id}")
+async def get_job(job_id: str, principal: Principal = Depends(authenticate)):
+    with connect(db_path) as db:
+        row = db.execute(
+            "SELECT id,status,provider,model,application_id,owner_key_id,priority,job_type,created_at,started_at,completed_at,progress,error_code,retry_count,result_metadata FROM jobs WHERE id=?",
+            (job_id,),
+        ).fetchone()
+    if not row:
+        raise HTTPException(404, "Job not found")
+    if (
+        row["application_id"]
+        and row["application_id"] != principal.application_id
+        and "admin" not in principal.scopes
+    ):
+        raise HTTPException(403, "Job belongs to another application")
+    if (
+        row["owner_key_id"]
+        and row["owner_key_id"] != principal.id
+        and "admin" not in principal.scopes
+    ):
+        raise HTTPException(403, "Job belongs to another API key")
+    return dict(row)
+
+
+@app.post("/api/v1/jobs/{job_id}/cancel")
+async def cancel_job(job_id: str, principal: Principal = Depends(authenticate)):
+    with connect(db_path) as db:
+        row = db.execute(
+            "SELECT application_id,owner_key_id,status FROM jobs WHERE id=?", (job_id,)
+        ).fetchone()
+    if not row:
+        raise HTTPException(404, "Job not found")
+    if (
+        row["application_id"]
+        and row["application_id"] != principal.application_id
+        and "admin" not in principal.scopes
+    ):
+        raise HTTPException(403, "Job belongs to another application")
+    if (
+        row["owner_key_id"]
+        and row["owner_key_id"] != principal.id
+        and "admin" not in principal.scopes
+    ):
+        raise HTTPException(403, "Job belongs to another API key")
+    task = _JOB_TASKS.get(job_id)
+    if task and not task.done():
+        task.cancel()
+        return {"id": job_id, "status": "cancellation_requested"}
+    if row["status"] in {"Pending", "Waiting for resources"}:
+        _JOB_PAYLOADS.pop(job_id, None)
+        with connect(db_path) as db:
+            db.execute(
+                "UPDATE jobs SET status='Cancelled',completed_at=CURRENT_TIMESTAMP,error_code='cancelled' WHERE id=?",
+                (job_id,),
+            )
+        return {"id": job_id, "status": "Cancelled"}
+    raise HTTPException(409, "Job can no longer be cancelled")
+
+
+@app.get("/api/v1/metrics")
+async def metrics(_: Principal = Depends(require_admin)):
+    return {
+        **live_metrics(),
+        "scheduler": {
+            "mode": scheduler.mode,
+            "active": scheduler.active_count,
+            "waiting": scheduler.waiting_count,
+        },
+    }
+
+
+class SchedulerSettingsRequest(BaseModel):
+    mode: Literal["automatic", "gaming_priority", "image_generation_priority", "cpu_only", "manual"]
+    reserve_vram_mib: int = Field(default=768, ge=256, le=65536)
+    reserve_ram_mib: int = Field(default=2048, ge=256, le=1048576)
+
+
+@app.get("/api/v1/settings/scheduler")
+async def get_scheduler_settings(_: Principal = Depends(require_admin)):
+    with connect(db_path) as db:
+        values = {
+            row["key"]: row["value"] for row in db.execute("SELECT key,value FROM app_settings")
+        }
+    return {
+        "mode": values.get("scheduler_mode", settings.scheduler_mode),
+        "reserve_vram_mib": int(values.get("reserve_vram_mib", settings.reserve_vram_mib)),
+        "reserve_ram_mib": int(values.get("reserve_ram_mib", settings.reserve_ram_mib)),
+        "max_concurrent": 1,
+        "cpu_only_supported": False,
+        "image_generation_available": False,
+    }
+
+
+@app.patch("/api/v1/settings/scheduler")
+async def update_scheduler_settings(
+    body: SchedulerSettingsRequest, _: Principal = Depends(require_admin)
+):
+    if body.mode == "cpu_only":
+        raise HTTPException(
+            409,
+            {
+                "code": "cpu_only_unavailable",
+                "message": "Ollama CPU-only execution is not enforced by the current adapter",
+            },
+        )
+    scheduler.mode = body.mode
+    scheduler.reserve_vram_bytes = body.reserve_vram_mib * 1024**2
+    scheduler.reserve_ram_bytes = body.reserve_ram_mib * 1024**2
+    settings.scheduler_mode = body.mode
+    settings.reserve_vram_mib = body.reserve_vram_mib
+    settings.reserve_ram_mib = body.reserve_ram_mib
+    with connect(db_path) as db:
+        db.executemany(
+            "INSERT INTO app_settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=CURRENT_TIMESTAMP",
+            [
+                ("scheduler_mode", body.mode),
+                ("reserve_vram_mib", str(body.reserve_vram_mib)),
+                ("reserve_ram_mib", str(body.reserve_ram_mib)),
+            ],
+        )
+    return await get_scheduler_settings(_)
+
+
+@app.get("/api/v1/analytics/usage")
+async def usage_analytics(_: Principal = Depends(require_admin)):
+    with connect(db_path) as db:
+        rows = db.execute(
+            "SELECT model,count(*) AS requests,avg(latency_ms) AS average_latency_ms,"
+            "sum(prompt_tokens) AS prompt_tokens,sum(completion_tokens) AS completion_tokens "
+            "FROM api_usage WHERE created_at >= datetime('now','-7 days') "
+            "GROUP BY model ORDER BY requests DESC"
+        ).fetchall()
+        totals = db.execute(
+            "SELECT count(*) AS requests,sum(status_code>=400) AS errors FROM api_usage "
+            "WHERE created_at >= datetime('now','-7 days')"
+        ).fetchone()
+    return {
+        "window": "7d",
+        "requests": totals["requests"],
+        "errors": totals["errors"] or 0,
+        "models": [dict(row) for row in rows],
+    }
+
+
+@app.get("/api/v1/benchmarks")
+async def benchmarks(_: Principal = Depends(require_admin)):
+    with connect(db_path) as db:
+        rows = db.execute(
+            "SELECT * FROM benchmark_runs ORDER BY created_at DESC LIMIT 100"
+        ).fetchall()
+    data = []
+    for row in rows:
+        item = dict(row)
+        for field in ("configuration", "metrics"):
+            try:
+                item[field] = json.loads(item[field] or "{}")
+            except (TypeError, json.JSONDecodeError):
+                item[field] = {}
+        data.append(item)
+    return {"data": data, "available": True}
+
+
+class BenchmarkRequest(BaseModel):
+    model: str = Field(min_length=1, max_length=200)
+    prompt: str = Field(default="Reply with exactly: NexusAI benchmark complete.", min_length=1, max_length=500)
+    max_tokens: int = Field(default=32, ge=1, le=64)
+    runs: int = Field(default=1, ge=1, le=3)
+    context_length: int = Field(default=512, ge=256, le=8192)
+    mode: Literal["warm", "cold"] = "warm"
+
+
+def _benchmark_row(run_id: str) -> dict[str, Any] | None:
+    with connect(db_path) as db:
+        row = db.execute("SELECT * FROM benchmark_runs WHERE id=?", (run_id,)).fetchone()
+    if not row:
+        return None
+    result = dict(row)
+    for field in ("configuration", "metrics"):
+        try:
+            result[field] = json.loads(result[field] or "{}")
+        except (TypeError, json.JSONDecodeError):
+            result[field] = {}
+    return result
+
+
+def _save_benchmark(run_id: str, *, status: str, metrics: dict[str, Any] | None = None, error: str | None = None):
+    with connect(db_path) as db:
+        db.execute(
+            "UPDATE benchmark_runs SET status=?,metrics=?,error_code=?,completed_at=CASE WHEN ? IN ('Completed','Failed','Cancelled','Interrupted') THEN CURRENT_TIMESTAMP ELSE completed_at END WHERE id=?",
+            (status, json.dumps(metrics or {}), error, status, run_id),
+        )
+
+
+async def _benchmark_stream(payload: dict[str, Any], telemetry: dict[str, Any]) -> dict[str, Any]:
+    started = time.perf_counter()
+    first_token_at: float | None = None
+    finish_reason = None
+    usage = None
+    provider_timings: dict[str, Any] = {}
+    text_parts: list[str] = []
+    buffer = ""
+    async for raw in ollama.chat_stream(payload):
+        now = time.perf_counter()
+        buffer += raw.decode("utf-8", errors="replace")
+        while "\n" in buffer:
+            line, buffer = buffer.split("\n", 1)
+            if not line.startswith("data:"):
+                continue
+            value = line[5:].strip()
+            if not value or value == "[DONE]":
+                continue
+            try:
+                event = json.loads(value)
+            except json.JSONDecodeError:
+                continue
+            choices = event.get("choices") or []
+            if choices:
+                choice = choices[0]
+                delta = choice.get("delta") or {}
+                content = delta.get("content")
+                if isinstance(content, str) and content:
+                    if first_token_at is None:
+                        first_token_at = now
+                    text_parts.append(content)
+                finish_reason = choice.get("finish_reason") or finish_reason
+            if isinstance(event.get("usage"), dict):
+                usage = event["usage"]
+            if isinstance(event.get("timings"), dict):
+                provider_timings.update(event["timings"])
+    total_ms = (time.perf_counter() - started) * 1000
+    generated = (usage or {}).get("completion_tokens")
+    generation_seconds = max(0.001, total_ms / 1000 - (first_token_at - started if first_token_at else total_ms / 1000)) if first_token_at is not None else None
+    prompt_tokens = (usage or {}).get("prompt_tokens")
+    prompt_eval_ns = provider_timings.get("prompt_eval_duration")
+    eval_ns = provider_timings.get("eval_duration")
+    return {
+        "time_to_first_token_ms": round((first_token_at - started) * 1000, 2)
+        if first_token_at is not None
+        else None,
+        "total_inference_ms": round(total_ms, 2),
+        "generation_tokens_per_second_observed": round(generated / generation_seconds, 2)
+        if generated and generation_seconds
+        else None,
+        "prompt_evaluation_tokens_per_second_provider": round(prompt_tokens * 1e9 / prompt_eval_ns, 2)
+        if prompt_tokens and prompt_eval_ns
+        else None,
+        "generation_tokens_per_second_provider": round(generated * 1e9 / eval_ns, 2)
+        if generated and eval_ns
+        else None,
+        "generated_text_chars": sum(len(part) for part in text_parts),
+        "usage": usage,
+        "finish_reason": finish_reason,
+        "provider_timings": provider_timings,
+    }
+
+
+async def _sample_benchmark_hardware(stop: asyncio.Event, peaks: dict[str, Any]):
+    while not stop.is_set():
+        try:
+            snapshot = await asyncio.to_thread(live_metrics)
+            memory = snapshot.get("memory", {})
+            available = memory.get("available_bytes")
+            total = memory.get("total_bytes")
+            used_ram = total - available if total is not None and available is not None else None
+            if used_ram is not None:
+                peaks["peak_ram_bytes_observed"] = max(peaks.get("peak_ram_bytes_observed") or 0, used_ram)
+            for gpu in snapshot.get("gpus", []):
+                used = gpu.get("memory_used_bytes")
+                util = gpu.get("utilization_percent")
+                temp = gpu.get("temperature_c")
+                if used is not None:
+                    peaks["peak_vram_bytes_observed"] = max(peaks.get("peak_vram_bytes_observed") or 0, used)
+                if util is not None:
+                    peaks["peak_gpu_utilization_percent_observed"] = max(peaks.get("peak_gpu_utilization_percent_observed") or 0, util)
+                if temp is not None:
+                    peaks["peak_gpu_temperature_c_observed"] = max(peaks.get("peak_gpu_temperature_c_observed") or 0, temp)
+        except Exception:
+            pass
+        try:
+            await asyncio.wait_for(stop.wait(), timeout=1)
+        except TimeoutError:
+            pass
+
+
+async def _run_benchmark(run_id: str, body: BenchmarkRequest, model_info: dict[str, Any]):
+    task = asyncio.current_task()
+    if task:
+        _BENCHMARK_TASKS[run_id] = task
+    metrics: dict[str, Any] = {"runs": [], "provider_reported": {}, "system_observed": {}}
+    stop = asyncio.Event()
+    peaks: dict[str, Any] = {}
+    sampler = asyncio.create_task(_sample_benchmark_hardware(stop, peaks))
+    try:
+        _save_benchmark(run_id, status="Waiting for resources", metrics=metrics)
+        initially_loaded = model_info.get("status") == "loaded"
+        if body.mode == "cold" and initially_loaded:
+            raise SchedulerError("cold_benchmark_model_loaded", "Cold benchmark requires an unloaded model; NexusAI will not unload externally managed models")
+        if body.mode == "warm" and not initially_loaded:
+            warm_payload = {
+                "model": model_info["id"],
+                "messages": [{"role": "user", "content": body.prompt}],
+                "max_tokens": min(body.max_tokens, 16),
+                "stream": False,
+                "temperature": 0,
+                "think": False,
+                "options": {"num_ctx": body.context_length},
+            }
+            async with scheduler.reserve(f"{run_id}-warmup", model_info, False):
+                warmup = await asyncio.wait_for(ollama.chat_completion(warm_payload), timeout=settings.inference_timeout_seconds)
+            load_ns = (warmup.get("timings") or {}).get("load_duration")
+            metrics["model_loading_duration_ms"] = round(load_ns / 1_000_000, 2) if load_ns is not None else None
+        else:
+            metrics["model_loading_duration_ms"] = 0.0
+        for index in range(body.runs):
+            _save_benchmark(run_id, status="Running", metrics={**metrics, "completed_runs": index})
+            payload = {
+                "model": model_info["id"],
+                "messages": [{"role": "user", "content": body.prompt}],
+                "max_tokens": body.max_tokens,
+                "stream": True,
+                "stream_options": {"include_usage": True},
+                "temperature": 0,
+                "think": False,
+                "options": {"num_ctx": body.context_length},
+            }
+            async with scheduler.reserve(f"{run_id}-{index}", model_info, initially_loaded or body.mode == "warm"):
+                run = await asyncio.wait_for(_benchmark_stream(payload, peaks), timeout=settings.inference_timeout_seconds)
+            metrics["runs"].append(run)
+            if index == 0:
+                load_ns = (run.get("provider_timings") or {}).get("load_duration")
+                if load_ns is not None and (metrics["model_loading_duration_ms"] in (None, 0, 0.0) or load_ns > metrics["model_loading_duration_ms"] * 1_000_000):
+                    metrics["model_loading_duration_ms"] = round(load_ns / 1_000_000, 2)
+        total_prompt_tokens = sum((run.get("usage") or {}).get("prompt_tokens", 0) for run in metrics["runs"])
+        total_completion_tokens = sum((run.get("usage") or {}).get("completion_tokens", 0) for run in metrics["runs"])
+        total_prompt_ns = sum((run.get("provider_timings") or {}).get("prompt_eval_duration", 0) for run in metrics["runs"])
+        total_eval_ns = sum((run.get("provider_timings") or {}).get("eval_duration", 0) for run in metrics["runs"])
+        metrics["provider_reported"] = {
+            "prompt_tokens": total_prompt_tokens,
+            "completion_tokens": total_completion_tokens,
+            "timings": [run.get("provider_timings") or {} for run in metrics["runs"]],
+            "model_loading_duration_ms": metrics["model_loading_duration_ms"],
+            "prompt_evaluation_tokens_per_second": round(total_prompt_tokens * 1e9 / total_prompt_ns, 2) if total_prompt_ns else None,
+            "generation_tokens_per_second": round(total_completion_tokens * 1e9 / total_eval_ns, 2) if total_eval_ns else None,
+        }
+        metrics["system_observed"] = peaks
+        metrics["estimated"] = {"note": "No estimated benchmark values are substituted for provider-reported or system-observed measurements."}
+        _save_benchmark(run_id, status="Completed", metrics=metrics)
+    except asyncio.CancelledError:
+        _save_benchmark(run_id, status="Cancelled", metrics=metrics, error="cancelled")
+        raise
+    except SchedulerError as exc:
+        _save_benchmark(run_id, status="Failed", metrics=metrics, error=exc.code)
+    except (ProviderError, TimeoutError) as exc:
+        code = exc.code if isinstance(exc, ProviderError) else "benchmark_timeout"
+        _save_benchmark(run_id, status="Failed", metrics=metrics, error=code)
+    except Exception:
+        _save_benchmark(run_id, status="Failed", metrics=metrics, error="benchmark_failed")
+    finally:
+        stop.set()
+        sampler.cancel()
+        await asyncio.gather(sampler, return_exceptions=True)
+        _BENCHMARK_TASKS.pop(run_id, None)
+
+
+@app.post("/api/v1/benchmarks", status_code=202)
+async def start_benchmark(body: BenchmarkRequest, _: Principal = Depends(require_admin)):
+    status, models = await _connected_provider()
+    native, model_info = await resolve_model(body.model)
+    model_info = {**model_info, "id": native}
+    if body.mode == "cold" and model_info.get("status") == "loaded":
+        raise HTTPException(409, {"code": "cold_benchmark_model_loaded", "message": "Model is already loaded; cold run would require unloading provider-managed state."})
+    run_id = str(uuid.uuid4())
+    config = {"mode": body.mode, "max_tokens": body.max_tokens, "context_length": body.context_length, "runs": body.runs, "prompt_characters": len(body.prompt), "provider": status["provider"]}
+    with connect(db_path) as db:
+        db.execute("INSERT INTO benchmark_runs(id,model,provider,status,configuration,metrics) VALUES(?,?,?,?,?,?)", (run_id, body.model, status["provider"], "Pending", json.dumps(config), "{}"))
+    task = asyncio.create_task(_run_benchmark(run_id, body, model_info))
+    _BENCHMARK_TASKS[run_id] = task
+    return {"id": run_id, "status": "Pending", "model": body.model}
+
+
+@app.post("/api/v1/benchmarks/{run_id}/cancel")
+async def cancel_benchmark(run_id: str, _: Principal = Depends(require_admin)):
+    record = _benchmark_row(run_id)
+    if not record:
+        raise HTTPException(404, "Benchmark not found")
+    task = _BENCHMARK_TASKS.get(run_id)
+    if task and not task.done():
+        task.cancel()
+        return {"id": run_id, "status": "cancellation_requested"}
+    if record["status"] in {"Pending", "Waiting for resources", "Running"}:
+        _save_benchmark(run_id, status="Cancelled", metrics=record["metrics"], error="cancelled")
+        return {"id": run_id, "status": "Cancelled"}
+    raise HTTPException(409, "Benchmark can no longer be cancelled")

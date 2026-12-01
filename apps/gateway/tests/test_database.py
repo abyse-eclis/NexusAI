@@ -1,0 +1,54 @@
+import sqlite3
+
+from nexusai.storage.database import LATEST_SCHEMA_VERSION, connect, initialize
+
+
+def test_sqlite_wal_and_migrations_are_repeatable(tmp_path):
+    path = tmp_path / "state" / "nexusai.sqlite3"
+    initialize(path)
+    with connect(path) as db:
+        assert db.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
+        versions = [
+            row[0] for row in db.execute("SELECT version FROM schema_migrations ORDER BY version")
+        ]
+        assert versions == list(range(1, LATEST_SCHEMA_VERSION + 1))
+        names = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    initialize(path)
+    with connect(path) as db:
+        assert db.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+        assert db.execute("SELECT count(*) FROM applications").fetchone()[0] == 0
+    assert {
+        "applications",
+        "api_keys",
+        "aliases",
+        "jobs",
+        "benchmark_runs",
+        "web_sessions",
+        "app_settings",
+    } <= names
+
+
+def test_migrations_preserve_existing_rows(tmp_path):
+    path = tmp_path / "existing.sqlite3"
+    db = sqlite3.connect(path)
+    db.executescript("""
+      CREATE TABLE applications(id TEXT PRIMARY KEY,name TEXT NOT NULL,description TEXT NOT NULL DEFAULT '',enabled INTEGER NOT NULL DEFAULT 1,created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);
+      CREATE TABLE api_keys(id TEXT PRIMARY KEY,application_id TEXT,label TEXT NOT NULL,prefix TEXT NOT NULL,secret_hash TEXT NOT NULL UNIQUE,scopes TEXT NOT NULL,revoked INTEGER NOT NULL DEFAULT 0,created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,last_used_at TEXT,FOREIGN KEY(application_id) REFERENCES applications(id));
+      CREATE TABLE aliases(alias TEXT PRIMARY KEY,provider TEXT NOT NULL,native_model TEXT NOT NULL,created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);
+      CREATE TABLE jobs(id TEXT PRIMARY KEY,status TEXT NOT NULL,provider TEXT,model TEXT,created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,details TEXT);
+      INSERT INTO applications(id,name) VALUES('app_existing','existing');
+      INSERT INTO aliases(alias,provider,native_model) VALUES('local-fast','ollama','qwen3:1.7b');
+    """)
+    db.commit()
+    db.close()
+    initialize(path)
+    with connect(path) as db:
+        assert (
+            db.execute("SELECT name FROM applications WHERE id='app_existing'").fetchone()[0]
+            == "existing"
+        )
+        assert (
+            db.execute("SELECT native_model FROM aliases WHERE alias='local-fast'").fetchone()[0]
+            == "qwen3:1.7b"
+        )
+        assert db.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
