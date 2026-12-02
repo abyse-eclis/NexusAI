@@ -6,7 +6,7 @@ import re
 from urllib.parse import urlsplit, urlunsplit
 
 import httpx
-from websockets.asyncio.client import connect as connect_websocket
+from websockets.asyncio.client import connect as WebSocketConnect
 from websockets.exceptions import WebSocketException
 
 from nexusai.images import ImageRequest
@@ -77,6 +77,12 @@ def workflow(checkpoint: str, options: ImageRequest, seed: int, reference: str) 
         "6": node("VAEDecode", samples=["5", 0], vae=["1", 2]),
         "7": node("SaveImage", images=["6", 0], filename_prefix=output_prefix(reference)),
     }
+
+
+class _LoopbackWebSocket(WebSocketConnect):
+    def process_redirect(self, exc: Exception) -> Exception:
+        # A local provider must not redirect the gateway to another service.
+        return exc
 
 
 class ComfyUIProvider:
@@ -170,7 +176,7 @@ class ComfyUIProvider:
             ready.set()
             return
         try:
-            async with connect_websocket(
+            async with _LoopbackWebSocket(
                 self.endpoint.replace("http:", "ws:", 1) + f"/ws?clientId={reference}",
                 open_timeout=1, close_timeout=1, proxy=None, max_size=1024**2,
             ) as socket:

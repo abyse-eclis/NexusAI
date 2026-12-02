@@ -12,6 +12,7 @@ import httpx
 import pytest
 import uvicorn
 from fastapi import FastAPI, Request, Response, WebSocket
+from fastapi.responses import RedirectResponse
 from openai import AsyncOpenAI
 from test_sdk_contract import MODEL, mock_provider
 
@@ -492,3 +493,23 @@ async def test_provider_request_timeout_and_redirect_rejection():
         await provider.checkpoints()
     assert error.value.status_code == 503
     assert paths == ["/models/checkpoints"]
+
+    app = FastAPI()
+    followed = asyncio.Event()
+    redirected = asyncio.Event()
+
+    @app.websocket("/ws")
+    async def redirect_socket(websocket: WebSocket):
+        await websocket.send_denial_response(RedirectResponse("/unexpected"))
+        redirected.set()
+
+    @app.websocket("/unexpected")
+    async def unexpected(websocket: WebSocket):
+        followed.set()
+        await websocket.close()
+
+    async with serve(app) as endpoint:
+        provider = ComfyUIProvider(endpoint)
+        ready = asyncio.Event()
+        await asyncio.wait_for(provider.progress("test", ready, lambda value: None), 3)
+        assert ready.is_set() and redirected.is_set() and not followed.is_set()
