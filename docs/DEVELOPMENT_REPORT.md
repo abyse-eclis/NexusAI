@@ -202,3 +202,19 @@ The authenticated discovery route `GET /api/v1/providers/comfyui` checks the loc
 ## Round 3.0 current checkpoint
 
 Asset metadata migration 7 and authenticated list/retrieve/delete routes are committed. Backend tests and Ruff passed after this change. ComfyUI discovery exists, but the service is not installed and no image model is present. Image Generation API and Playground are incomplete. Historical commits 6948781 and b23c8cb contain private mount path data in the development report. They are ancestors of local dev and are not present on origin/main. Publishing this branch would expose that data. Push is therefore blocked until a history remediation approach is explicitly authorized. No rewrite or force push was performed.
+
+
+## Round 3B experimental image backend
+
+CPU-only verification passed 53 backend tests, Ruff, Python compilation,
+ESLint, TypeScript and the Dashboard production build. Automated integration
+exercises a loopback ComfyUI test server,
+WebSocket progress and history polling, scoped cancellation, timeout and
+restart fencing, cross-provider scheduling, and registered PNG assets. The
+official OpenAI Python and TypeScript SDKs exercise the image generation
+subset with synthetic outputs. The provider requires a confirmed SD 1.5
+checkpoint and metadata-disabled mode. The feature remains off by default.
+See the [image API](guides/image-generation.md) and
+[local hardware acceptance checklist](guides/comfyui-provider.md). Real
+ComfyUI, GPU image generation, memory measurements, and image quality have
+not been verified in Round 3B.
