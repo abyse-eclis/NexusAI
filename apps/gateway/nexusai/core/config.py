@@ -16,6 +16,14 @@ class Settings(BaseSettings):
     port: int = 8000
     data_dir: Path = Path.home() / ".local/share/nexusai"
     ollama_url: str = "http://127.0.0.1:11434"
+    image_generation_enabled: bool = False
+    comfyui_url: str = "http://127.0.0.1:8188"
+    comfyui_sd15_checkpoints: list[str] = Field(default_factory=list)
+    image_asset_dir: Path | None = None
+    image_max_pixels: int = Field(default=1024**2, ge=128**2, le=1024**2)
+    image_max_batch: int = Field(default=2, ge=1, le=4)
+    image_max_output_bytes: int = Field(default=8 * 1024**2, ge=1024, le=16 * 1024**2)
+    image_timeout_seconds: float = Field(default=120, ge=1, le=300)
     admin_api_key: str = ""
     inference_api_key: str = ""
     metrics_interval_seconds: float = 2.0

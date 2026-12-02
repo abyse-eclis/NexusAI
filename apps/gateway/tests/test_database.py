@@ -52,3 +52,29 @@ def test_migrations_preserve_existing_rows(tmp_path):
             == "qwen3:1.7b"
         )
         assert db.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+
+
+def test_v7_assets_and_text_jobs_survive_image_migration(tmp_path):
+    path = tmp_path / "v7.sqlite3"
+    initialize(path)
+    with connect(path) as db:
+        for table, names in {
+            "jobs": ("provider_reference", "provider_endpoint", "provider_unconfirmed", "cancel_requested"),
+            "generated_assets": ("provider", "provider_reference"),
+        }.items():
+            for name in names:
+                db.execute(f"ALTER TABLE {table} DROP COLUMN {name}")
+        db.execute("DELETE FROM schema_migrations WHERE version=8")
+        db.execute("INSERT INTO jobs(id,status,job_type) VALUES('old','Completed','chat')")
+        db.execute("""
+            INSERT INTO generated_assets(id,model,relative_path,mime_type,width,height,size_bytes)
+            VALUES('existing','model','existing.png','image/png',64,64,1)
+        """)
+    initialize(path)
+    initialize(path)
+    with connect(path) as db:
+        job = db.execute("SELECT * FROM jobs WHERE id='old'").fetchone()
+        asset = db.execute("SELECT * FROM generated_assets WHERE id='existing'").fetchone()
+        assert job["job_type"] == "text_inference" and job["status"] == "Completed"
+        assert job["provider_reference"] is None and job["provider_unconfirmed"] == 0
+        assert asset["relative_path"] == "existing.png" and asset["provider"] is None

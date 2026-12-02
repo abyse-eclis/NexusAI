@@ -46,6 +46,7 @@ class ResourceScheduler:
         self._gpu_lock = asyncio.Lock()
         self._active: dict[str, float] = {}
         self._waiting = 0
+        self.reconcile = None
 
     @property
     def active_count(self) -> int:
@@ -95,7 +96,10 @@ class ResourceScheduler:
         ram_available = int(ram_value) if ram_value is not None else None
         gpus = [gpu for gpu in snapshot["gpus"] if gpu.get("status") == "available"]
         gpu = gpus[0] if gpus else None
-        estimated = self.estimate_vram(model, loaded) if gpu else None
+        estimated = (
+            model["estimated_vram_bytes"] if "estimated_vram_bytes" in model
+            else self.estimate_vram(model, loaded)
+        ) if gpu else None
         free_vram = (
             int(gpu["memory_free_bytes"])
             if gpu and gpu.get("memory_free_bytes") is not None
@@ -121,7 +125,7 @@ class ResourceScheduler:
                 external,
                 gpu is not None,
             )
-        if ram_available < self.reserve_ram_bytes:
+        if ram_available < self.reserve_ram_bytes + model.get("estimated_ram_bytes", 0):
             return Admission(
                 False,
                 "insufficient_system_memory",
@@ -141,13 +145,15 @@ class ResourceScheduler:
                     False, "model_memory_unknown", None, free_vram, ram_available, external, True
                 )
             reserve = self.reserve_vram_bytes
-            if self.mode == "gaming_priority":
+            if self.mode == "gaming_priority" and total_vram is not None:
                 reserve = max(reserve, int(total_vram * 0.35))
             if free_vram < estimated + reserve:
                 return Admission(
                     False, "insufficient_vram", estimated, free_vram, ram_available, external, True
                 )
         else:
+            if model.get("requires_gpu"):
+                return Admission(False, "gpu_unavailable", estimated, None, ram_available, None, False)
             size = model.get("details", {}).get("parameter_size")
             if not size:
                 return Admission(
@@ -169,13 +175,15 @@ class ResourceScheduler:
 
     @asynccontextmanager
     async def reserve(
-        self, request_id: str, model: dict[str, Any], loaded: bool
+        self, request_id: str, model: dict[str, Any], loaded: bool, *, deadline: float | None = None
     ) -> AsyncIterator[Admission]:
-        deadline = time.monotonic() + self.queue_timeout_seconds
+        clock = asyncio.get_running_loop().time
+        if deadline is None:
+            deadline = clock() + self.queue_timeout_seconds
         self._waiting += 1
         acquired = False
         try:
-            remaining = max(0.0, deadline - time.monotonic())
+            remaining = max(0.0, deadline - clock())
             try:
                 await asyncio.wait_for(self._gpu_lock.acquire(), timeout=remaining)
                 acquired = True
@@ -184,17 +192,19 @@ class ResourceScheduler:
                     "scheduler_queue_timeout", "Timed out waiting for the inference slot"
                 ) from exc
             while True:
+                if self.reconcile is not None:
+                    await self.reconcile()
                 admission = await asyncio.to_thread(self.evaluate, model, loaded)
                 if admission.allowed:
                     self._active[request_id] = time.time()
                     break
-                if time.monotonic() >= deadline:
+                if clock() >= deadline:
                     raise SchedulerError(
                         admission.reason,
                         "Resources are reserved by external workloads or unavailable",
                         admission,
                     )
-                await asyncio.sleep(min(1.0, max(0.05, deadline - time.monotonic())))
+                await asyncio.sleep(min(1.0, max(0.05, deadline - clock())))
             yield admission
         finally:
             self._waiting = max(0, self._waiting - 1)

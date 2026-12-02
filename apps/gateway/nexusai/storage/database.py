@@ -1,7 +1,7 @@
 import sqlite3
 from pathlib import Path
 
-LATEST_SCHEMA_VERSION = 7
+LATEST_SCHEMA_VERSION = 8
 
 
 def connect(path: Path) -> sqlite3.Connection:
@@ -133,3 +133,13 @@ def initialize(path: Path) -> None:
             CREATE INDEX IF NOT EXISTS idx_assets_application_created ON generated_assets(application_id,created_at DESC);
             """)
             db.execute("INSERT INTO schema_migrations(version) VALUES(7)")
+
+        if not db.execute("SELECT 1 FROM schema_migrations WHERE version=8").fetchone():
+            _add_column(db, "jobs", "provider_reference", "TEXT")
+            _add_column(db, "jobs", "provider_endpoint", "TEXT")
+            _add_column(db, "jobs", "provider_unconfirmed", "INTEGER NOT NULL DEFAULT 0")
+            _add_column(db, "jobs", "cancel_requested", "INTEGER NOT NULL DEFAULT 0")
+            _add_column(db, "generated_assets", "provider", "TEXT")
+            _add_column(db, "generated_assets", "provider_reference", "TEXT")
+            db.execute("UPDATE jobs SET job_type='text_inference' WHERE job_type='chat'")
+            db.execute("INSERT INTO schema_migrations(version) VALUES(8)")
