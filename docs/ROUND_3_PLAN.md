@@ -1,7 +1,10 @@
 # Round 3 — Image Generation Architecture Plan
 
-This plan prepares extension points without installing ComfyUI, downloading model
-weights, or claiming image inference support.
+Round 3B implements an opt-in SD 1.5 image generation slice using the shared
+Gateway scheduler and generated asset registry. See the
+[image API](guides/image-generation.md) and
+[provider acceptance checklist](guides/comfyui-provider.md). Real hardware
+validation remains pending.
 
 ## Provider boundary
 
@@ -49,3 +52,13 @@ Before enabling the UI/API, add mock adapter tests, storage/path security tests,
 job recovery tests, license display, explicit download confirmation, and real
 ComfyUI end-to-end verification on an exclusive hardware window. Standard CI must
 remain CPU-only and must not download model weights.
+
+
+## Round 3B follow-up
+
+The native job route and OpenAI-compatible wait route are implemented. The
+scheduler uses one in-process reservation and fences new work on uncertain
+provider state. Reconciliation verifies terminal history without replaying
+prompts. Multi-process coordination, automatic asset retention, additional
+model families, image editing, catalog management and the full Image Playground
+remain future work. The existing benchmark route retains its own metadata.

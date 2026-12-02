@@ -24,16 +24,16 @@ NexusAI is an open-source, local-first AI gateway for discovering host hardware 
 
 ## Not implemented or not verified
 
-- **Image generation:** ComfyUI discovery and generated-asset metadata routes exist. ComfyUI installation, image models, generation endpoints, and Image Playground are incomplete.
+- **Image generation:** The experimental ComfyUI backend supports SD 1.5 text-to-image jobs with a controlled mock. Real-hardware validation and Image Playground remain pending.
 - **RakUI migration:** partial; the app shell, tables, charts and several domain-specific panels remain application-owned. Public immutable upstream package releases are not available, so MIT package archives are vendored.
 - **Benchmarks:** current real results are short, one-run warm observations and are not performance guarantees.
 - **Model lifecycle:** loading/unloading and model deletion/download controls are unavailable.
 - **Scheduler limits:** admission is an estimate and applies only to NexusAI-owned requests; external applications can change GPU availability after checks.
-- **Modes:** CPU-only is unavailable because the current provider cannot guarantee CPU placement. Image Generation Priority is configuration-only until ComfyUI is integrated.
+- **Modes:** CPU-only is unavailable because the current provider cannot guarantee CPU placement. Image Generation Priority is configuration-only.
 - **Queue recovery:** job metadata persists, but interrupted jobs do not resume because prompts are not stored.
-- AMD, Intel and Apple Silicon GPU adapters; Windows/macOS; ComfyUI/image/audio providers; hardware metrics streaming; production service/installer packaging; full keyboard/screen-reader and WCAG contrast audit.
+- AMD, Intel and Apple Silicon GPU adapters; Windows/macOS; additional image and audio providers; hardware metrics streaming; production service/installer packaging; full keyboard/screen-reader and WCAG contrast audit.
 
-Generated assets are stored in the local NexusAI data directory. The current API exposes asset listing, retrieval, and deletion. No image-generation endpoint is available yet.
+The experimental backend exposes asynchronous image jobs and an OpenAI-compatible generation subset. Outputs are managed through the generated asset API. See the [image API](docs/guides/image-generation.md) and [ComfyUI provider setup](docs/guides/comfyui-provider.md).
 
 See [RakUI integration](docs/RAKUI_INTEGRATION.md), [Round 2 gap analysis](docs/ROUND2_GAP_ANALYSIS.md), and [development report](docs/DEVELOPMENT_REPORT.md) for evidence and limitations.
 
@@ -124,4 +124,4 @@ See [architecture overview](docs/architecture/overview.md), [ADR-0001](docs/adr/
 
 NexusAI is licensed under GNU AGPL-3.0. See [LICENSE](LICENSE). Provider, dependency, font, and model licenses are separate and must be reviewed independently.
 
-The admin API can probe local ComfyUI through `GET /api/v1/providers/comfyui`. Image generation remains under development.
+The admin API can probe local ComfyUI through `GET /api/v1/providers/comfyui`. The [image generation feature](docs/guides/image-generation.md) is disabled by default.

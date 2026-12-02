@@ -40,9 +40,10 @@ class RequestLimiter:
 
     @asynccontextmanager
     async def request(
-        self, principal: Principal, *, wait: bool = False, timeout: float = 30
+        self, principal: Principal, *, wait: bool = False, timeout: float = 30, charge: bool = True
     ) -> AsyncIterator[None]:
-        await self.consume(principal)
+        if charge:
+            await self.consume(principal)
         deadline = time.monotonic() + timeout
         while True:
             async with self._lock:

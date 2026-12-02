@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import hashlib
 import itertools
 import json
@@ -15,15 +16,18 @@ from fastapi import Depends, FastAPI, Header, HTTPException, Request, Response
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, StreamingResponse
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from nexusai.auth import Principal, RequestLimiter
 from nexusai.core.config import get_settings
 from nexusai.hardware.discovery import hardware_snapshot, live_metrics
+from nexusai.images import ImageRequest, OpenAIImageRequest
+from nexusai.providers.comfyui import ComfyUIProvider, workflow
 from nexusai.providers.comfyui import discover as discover_comfyui
 from nexusai.providers.ollama import OllamaProvider, ProviderError
 from nexusai.scheduler import ResourceScheduler, SchedulerError
 from nexusai.storage.database import connect, initialize
+from nexusai.storage.images import asset_root, clean_png, delete_asset_file, read_asset, write_asset
 
 settings = get_settings()
 db_path = settings.data_dir / "nexusai.sqlite3"
@@ -85,6 +89,11 @@ async def lifespan(_: FastAPI):
             "WHERE status IN ('Pending','Waiting for resources','Running')"
         )
         db.execute("DELETE FROM web_sessions WHERE expires_at < ?", (_utc_iso(),))
+    try:
+        await _reconcile_images()
+    except SchedulerError:
+        # Keep management endpoints available while reservations fail closed.
+        pass
     worker = asyncio.create_task(_job_worker())
     try:
         yield
@@ -102,7 +111,7 @@ async def lifespan(_: FastAPI):
                 "UPDATE jobs SET status='Interrupted',error_code='gateway_shutdown',completed_at=CURRENT_TIMESTAMP WHERE status IN ('Pending','Waiting for resources','Loading model','Running')"
             )
             db.execute(
-                "DELETE FROM jobs WHERE status IN ('Completed','Failed','Cancelled','Interrupted') AND completed_at < datetime('now','-30 days')"
+                "DELETE FROM jobs WHERE provider_unconfirmed=0 AND status IN ('Completed','Failed','Cancelled','Interrupted') AND completed_at < datetime('now','-30 days')"
             )
 
 
@@ -184,7 +193,10 @@ async def validation_error_handler(request: Request, exc: RequestValidationError
         return JSONResponse(
             _openai_error("invalid_request_error", "Request validation failed"), status_code=422
         )
-    return JSONResponse({"detail": exc.errors()}, status_code=422)
+    errors = exc.errors()
+    if request.url.path == "/api/v1/images/jobs":
+        errors = [{key: error[key] for key in ("loc", "type", "msg")} for error in errors]
+    return JSONResponse({"detail": errors}, status_code=422)
 
 
 async def authenticate(
@@ -313,6 +325,7 @@ async def scheduler_error_handler(request: Request, exc: SchedulerError):
     if exc.admission:
         detail["resources"] = {
             "estimated_vram_bytes": exc.admission.estimated_vram_bytes,
+            "estimated_total_vram_bytes": exc.admission.estimated_total_vram_bytes,
             "available_vram_bytes": exc.admission.available_vram_bytes,
             "available_ram_bytes": exc.admission.available_ram_bytes,
             "non_free_vram_bytes": exc.admission.non_free_vram_bytes,
@@ -394,51 +407,76 @@ async def system_resources(_: Principal = Depends(require_admin)):
 
 @app.get("/api/v1/providers")
 async def list_providers(_: Principal = Depends(require_admin)):
-    return {"data": [await ollama.status()]}
+    return {"data": [await ollama.status(), await _image_provider_status()]}
 
 
 @app.get("/api/v1/providers/comfyui")
-async def comfyui_status(port: int = 8188, _: Principal = Depends(require_admin)):
+async def comfyui_status(port: int | None = None, _: Principal = Depends(require_admin)):
+    if port is None:
+        return await _image_provider_status()
     if not 1 <= port <= 65535:
         raise HTTPException(422, "Invalid local port")
     return await discover_comfyui(port)
 
 
+async def _asset_principal(principal: Principal = Depends(authenticate)) -> Principal:
+    if not ({"admin", "inference", "image:generate"} & principal.scopes):
+        raise HTTPException(403, "Asset permission required")
+    return principal
+
+
 @app.get("/api/v1/assets")
-async def generated_assets(principal: Principal = Depends(require_inference)):
+async def generated_assets(principal: Principal = Depends(_asset_principal)):
     with connect(db_path) as db:
         if "admin" in principal.scopes:
-            rows = db.execute("SELECT id,job_id,model,mime_type,width,height,size_bytes,created_at FROM generated_assets ORDER BY created_at DESC LIMIT 100").fetchall()
+            rows = db.execute("SELECT id,job_id,model,mime_type,width,height,size_bytes,created_at,provider,provider_reference FROM generated_assets ORDER BY created_at DESC LIMIT 100").fetchall()
         else:
-            rows = db.execute("SELECT id,job_id,model,mime_type,width,height,size_bytes,created_at FROM generated_assets WHERE application_id IS ? ORDER BY created_at DESC LIMIT 100", (principal.application_id,)).fetchall()
+            rows = db.execute("""SELECT id,job_id,model,mime_type,width,height,size_bytes,created_at,provider,provider_reference FROM generated_assets WHERE application_id=? AND (provider IS NULL OR ?)
+                ORDER BY created_at DESC LIMIT 100""", (principal.application_id, "image:generate" in principal.scopes)).fetchall()
     return {"data": [dict(row) for row in rows]}
 
 
 @app.get("/api/v1/assets/{asset_id}")
-async def get_generated_asset(asset_id: str, principal: Principal = Depends(require_inference)):
+async def get_generated_asset(
+    asset_id: str, download: bool = True, principal: Principal = Depends(_asset_principal)
+):
     with connect(db_path) as db:
         row = db.execute("SELECT * FROM generated_assets WHERE id=?", (asset_id,)).fetchone()
-    if not row or ("admin" not in principal.scopes and row["application_id"] != principal.application_id):
+    if not row or ("admin" not in principal.scopes and (
+        principal.application_id is None or row["application_id"] != principal.application_id
+        or (row["provider"] == "comfyui" and "image:generate" not in principal.scopes)
+    )):
         raise HTTPException(404, "Asset not found")
-    root = (settings.data_dir / "generated-assets").resolve()
-    path = (root / row["relative_path"]).resolve()
-    if root not in path.parents or not path.is_file():
-        raise HTTPException(404, "Asset not found")
-    from fastapi.responses import FileResponse
-    return FileResponse(path, media_type=row["mime_type"], filename=f"{asset_id}.png")
+    try:
+        content = read_asset(
+            asset_root(settings.data_dir, settings.image_asset_dir), row["relative_path"], row["size_bytes"]
+        )
+    except (OSError, ValueError):
+        raise HTTPException(404, "Asset not found") from None
+    disposition = "attachment" if download else "inline"
+    return Response(content, media_type=row["mime_type"], headers={
+        "Content-Disposition": f'{disposition}; filename="{row["id"]}.png"',
+        "X-Content-Type-Options": "nosniff", "Cache-Control": "no-store",
+    })
 
 
 @app.delete("/api/v1/assets/{asset_id}")
-async def delete_generated_asset(asset_id: str, principal: Principal = Depends(require_inference)):
+async def delete_generated_asset(asset_id: str, principal: Principal = Depends(_asset_principal)):
     with connect(db_path) as db:
         row = db.execute("SELECT * FROM generated_assets WHERE id=?", (asset_id,)).fetchone()
-        if not row or ("admin" not in principal.scopes and row["application_id"] != principal.application_id):
+        if not row or ("admin" not in principal.scopes and (
+        principal.application_id is None or row["application_id"] != principal.application_id
+        or (row["provider"] == "comfyui" and "image:generate" not in principal.scopes)
+    )):
             raise HTTPException(404, "Asset not found")
+        try:
+            delete_asset_file(asset_root(settings.data_dir, settings.image_asset_dir), row["relative_path"])
+        except ValueError:
+            # Remove the invalid registry entry without touching its purported target.
+            pass
+        except OSError as exc:
+            raise HTTPException(503, "Asset could not be removed; retry the deletion") from exc
         db.execute("DELETE FROM generated_assets WHERE id=?", (asset_id,))
-    root = (settings.data_dir / "generated-assets").resolve()
-    path = (root / row["relative_path"]).resolve()
-    if root in path.parents and path.is_file():
-        path.unlink()
     return {"id": asset_id, "deleted": True}
 
 
@@ -454,28 +492,48 @@ async def test_ollama(_: Principal = Depends(require_admin)):
 
 @app.get("/api/v1/models")
 async def registry_models(_: Principal = Depends(require_admin)):
-    status, models = await _connected_provider()
+    status = await ollama.status()
+    image = await _image_provider_status()
+    models = _model_list(status) + image["models"]
     with connect(db_path) as db:
         aliases = db.execute("SELECT alias,provider,native_model FROM aliases").fetchall()
     return {"provider": status["id"], "data": models, "aliases": [dict(row) for row in aliases]}
 
 
 @app.get("/v1/models")
-async def public_models(principal: Principal = Depends(require_inference)):
+async def public_models(principal: Principal = Depends(_asset_principal)):
     await limiter.consume(principal)
-    status, models = await _connected_provider()
+    text_allowed = bool({"admin", "inference"} & principal.scopes)
+    image_allowed = "admin" in principal.scopes or (
+        principal.application_id is not None and "image:generate" in principal.scopes
+    )
+    models_by_provider = {}
+    if text_allowed:
+        text = await ollama.status()
+        if text["status"] == "connected":
+            models_by_provider["ollama"] = _model_list(text)
+    if image_allowed and settings.image_generation_enabled:
+        image = await _image_provider_status()
+        if image["status"] == "connected" and image["metadata_disabled"]:
+            models_by_provider["comfyui"] = [
+                model for model in image["models"] if "image_generation" in model["capabilities"]
+            ]
+    data = []
     with connect(db_path) as db:
-        for row in db.execute("SELECT alias,native_model FROM aliases"):
-            models.append(
-                {
-                    "id": row["alias"],
-                    "object": "model",
-                    "owned_by": "nexusai",
-                    "native_model": row["native_model"],
-                    "status": "installed",
-                }
-            )
-    return {"object": "list", "data": models, "provider": status["id"]}
+        for provider, models in models_by_provider.items():
+            data.extend(models)
+            installed = {model["id"]: model for model in models}
+            for row in db.execute("SELECT alias,native_model FROM aliases WHERE provider=?", (provider,)):
+                native = installed.get(row["native_model"])
+                if native is not None:
+                    data.append({
+                        **native, "id": row["alias"], "owned_by": "nexusai",
+                        "native_model": row["native_model"],
+                    })
+    result = {"object": "list", "data": data}
+    if "ollama" in models_by_provider:
+        result["provider"] = text["id"]
+    return result
 
 
 class ChatRequest(BaseModel):
@@ -499,7 +557,7 @@ class ChatRequest(BaseModel):
 
 async def resolve_model(name: str) -> tuple[str, dict[str, Any]]:
     with connect(db_path) as db:
-        row = db.execute("SELECT native_model FROM aliases WHERE alias=?", (name,)).fetchone()
+        row = db.execute("SELECT native_model FROM aliases WHERE alias=? AND provider='ollama'", (name,)).fetchone()
     native = row["native_model"] if row else name
     _, models = await _connected_provider()
     model = next((item for item in models if item["id"] == native), None)
@@ -553,12 +611,14 @@ async def chat_completions(
     payload = body.model_dump(exclude_none=True)
     payload["model"] = native
     started = time.perf_counter()
-    loaded = model_info.get("status") == "loaded"
+    async def refresh_loaded():
+        return await ollama.model_resident(native)
+
     if body.stream:
         stack = AsyncExitStack()
         try:
             await stack.enter_async_context(limiter.request(principal))
-            await stack.enter_async_context(scheduler.reserve(request_id, model_info, loaded))
+            await stack.enter_async_context(scheduler.reserve(request_id, model_info, False, refresh_loaded=refresh_loaded))
         except BaseException:
             await stack.aclose()
             raise
@@ -599,7 +659,7 @@ async def chat_completions(
     status_code = 200
     try:
         async with limiter.request(principal):
-            async with scheduler.reserve(request_id, model_info, loaded):
+            async with scheduler.reserve(request_id, model_info, False, refresh_loaded=refresh_loaded):
                 result = await asyncio.wait_for(
                     ollama.chat_completion(payload), timeout=settings.inference_timeout_seconds + 1
                 )
@@ -623,19 +683,27 @@ async def chat_completions(
 class AliasRequest(BaseModel):
     alias: str = Field(min_length=1, max_length=100, pattern=r"^[a-zA-Z0-9._-]+$")
     model: str = Field(min_length=1, max_length=200)
+    provider: Literal["ollama", "comfyui"] = "ollama"
 
 
 @app.post("/api/v1/aliases", status_code=201)
 async def create_alias(body: AliasRequest, _: Principal = Depends(require_admin)):
-    _, models = await _connected_provider()
-    if body.model not in {model["id"] for model in models}:
-        raise HTTPException(404, "Target model is not installed")
+    if body.provider == "comfyui":
+        provider = await _image_provider_status()
+        if provider["status"] != "connected" or not provider["metadata_disabled"]:
+            raise HTTPException(503, "ComfyUI is unavailable or metadata is enabled")
+        candidates = {model["id"] for model in provider["models"] if model["capabilities"]}
+    else:
+        _, models = await _connected_provider()
+        candidates = {model["id"] for model in models}
+    if body.model not in candidates:
+        raise HTTPException(404, "Target model is not installed or compatible")
     with connect(db_path) as db:
         db.execute(
             "INSERT INTO aliases(alias,provider,native_model) VALUES(?,?,?) ON CONFLICT(alias) DO UPDATE SET provider=excluded.provider,native_model=excluded.native_model",
-            (body.alias, "ollama", body.model),
+            (body.alias, body.provider, body.model),
         )
-    return {"alias": body.alias, "provider": "ollama", "model": body.model}
+    return {"alias": body.alias, "provider": body.provider, "model": body.model}
 
 
 @app.delete("/api/v1/aliases/{alias}")
@@ -755,9 +823,11 @@ def _issue_key(db, body: KeyRequest, key_id: str | None = None):
 
 @app.post("/api/v1/keys", status_code=201)
 async def create_key(body: KeyRequest, _: Principal = Depends(require_admin)):
-    allowed = {"inference", "admin"}
+    allowed = {"inference", "admin", "image:generate"}
     if not body.scopes or set(body.scopes) - allowed:
-        raise HTTPException(422, "Scopes must be inference and/or admin")
+        raise HTTPException(422, "Scopes must be inference, admin, or image:generate")
+    if "image:generate" in body.scopes and not body.application_id:
+        raise HTTPException(422, "Image generation keys require an application")
     if body.application_id and "admin" in body.scopes:
         raise HTTPException(422, "Application keys cannot have admin scope")
     with connect(db_path) as db:
@@ -829,14 +899,15 @@ class JobRequest(BaseModel):
 
 
 @app.get("/api/v1/jobs")
-async def jobs(principal: Principal = Depends(require_inference)):
+async def jobs(principal: Principal = Depends(_asset_principal)):
     with connect(db_path) as db:
         query = "SELECT id,status,provider,model,priority,job_type,created_at,started_at,completed_at,progress,error_code,retry_count,result_metadata FROM jobs"
         if "admin" not in principal.scopes:
             if principal.application_id:
-                query += " WHERE application_id=?"
+                query += " WHERE application_id=? AND (job_type!='image_generation' OR ?)"
                 rows = db.execute(
-                    query + " ORDER BY created_at DESC LIMIT 100", (principal.application_id,)
+                    query + " ORDER BY created_at DESC LIMIT 100",
+                    (principal.application_id, "image:generate" in principal.scopes),
                 )
             else:
                 query += " WHERE owner_key_id=?"
@@ -851,7 +922,7 @@ async def create_job(
     body: JobRequest, request: Request, principal: Principal = Depends(require_inference)
 ):
     await limiter.consume(principal)
-    status, models = await _connected_provider()
+    status, _ = await _connected_provider()
     native_model, model_info = await resolve_model(body.model)
     idempotency = request.headers.get("Idempotency-Key")
     if idempotency and (
@@ -885,7 +956,7 @@ async def create_job(
                 body.model,
                 principal.application_id,
                 body.priority,
-                "chat",
+                "text_inference",
                 idempotency,
                 0,
                 principal.id if principal.id.startswith("key_") else None,
@@ -896,6 +967,7 @@ async def create_job(
             "model": native_model,
             "model_info": model_info,
             "payload": body.model_dump(),
+            "deadline": asyncio.get_running_loop().time() + settings.queue_timeout_seconds,
         }
         try:
             _JOB_QUEUE.put_nowait((-body.priority, next(_JOB_SEQUENCE), job_id))
@@ -920,21 +992,42 @@ async def _job_worker():
             item = _JOB_PAYLOADS.get(job_id)
             if item is None:
                 continue
-            task = asyncio.create_task(
-                _run_job(
-                    job_id, item["principal"], item["model"], item["model_info"], item["payload"]
+            if "image" in item:
+                operation = _run_image_job(job_id, item["principal"], *item["image"])
+            else:
+                operation = _run_job(
+                    job_id, item["principal"], item["model"], item["model_info"], item["payload"], item["deadline"]
                 )
-            )
+            task = asyncio.create_task(operation)
             _JOB_TASKS[job_id] = task
             await task
         except asyncio.CancelledError:
-            running = _JOB_TASKS.get(job_id)
-            if running and not running.done():
-                running.cancel()
-                await asyncio.gather(running, return_exceptions=True)
-            raise
+            if asyncio.current_task().cancelling():
+                raise
         finally:
+            _JOB_TASKS.pop(job_id, None)
+            _JOB_PAYLOADS.pop(job_id, None)
             _JOB_QUEUE.task_done()
+
+
+def _check_queued_key(principal: Principal, scope: str) -> None:
+    if not principal.id.startswith("key_"):
+        return
+    with connect(db_path) as db:
+        row = db.execute(
+            """SELECT k.revoked,k.expires_at,k.scopes,k.application_id,a.enabled
+            FROM api_keys k LEFT JOIN applications a ON a.id=k.application_id
+            WHERE k.id=?""",
+            (principal.id,),
+        ).fetchone()
+    if (
+        row is None or row["revoked"]
+        or (row["expires_at"] and row["expires_at"] <= _utc_iso())
+        or row["application_id"] != principal.application_id
+        or (row["application_id"] is not None and not row["enabled"])
+        or not ({scope, "admin"} & set(row["scopes"].split(",")))
+    ):
+        raise SchedulerError("job_authorization_expired", "Queued job authorization is no longer valid")
 
 
 async def _run_job(
@@ -943,25 +1036,41 @@ async def _run_job(
     requested_model: str,
     model_info: dict[str, Any],
     payload: dict[str, Any],
+    deadline: float,
 ):
     started = time.perf_counter()
     try:
         with connect(db_path) as db:
-            db.execute(
-                "UPDATE jobs SET status='Waiting for resources',started_at=CURRENT_TIMESTAMP,progress=0.1 WHERE id=?",
+            claimed = db.execute(
+                """UPDATE jobs SET status='Waiting for resources',started_at=CURRENT_TIMESTAMP,
+                progress=0.1 WHERE id=? AND status='Pending'""",
                 (job_id,),
+            ).rowcount
+        if not claimed:
+            return
+        _check_queued_key(principal, "inference")
+
+        async def refresh_loaded():
+            return await ollama.model_resident(requested_model)
+
+        async with AsyncExitStack() as resources:
+            try:
+                async with asyncio.timeout_at(deadline):
+                    await resources.enter_async_context(limiter.request(principal, wait=True, charge=False))
+            except TimeoutError as exc:
+                raise SchedulerError("scheduler_queue_timeout", "Text job timed out in the queue") from exc
+            await resources.enter_async_context(
+                scheduler.reserve(job_id, model_info, False, deadline=deadline, refresh_loaded=refresh_loaded)
             )
-        native = model_info["id"]
-        async with limiter.request(principal, wait=True, timeout=settings.queue_timeout_seconds):
-            async with scheduler.reserve(job_id, model_info, model_info.get("status") == "loaded"):
-                with connect(db_path) as db:
-                    db.execute(
-                        "UPDATE jobs SET status='Running',progress=0.25 WHERE id=?", (job_id,)
-                    )
-                result = await asyncio.wait_for(
-                    ollama.chat_completion({**payload, "model": native}),
-                    timeout=settings.inference_timeout_seconds,
+            _check_queued_key(principal, "inference")
+            with connect(db_path) as db:
+                db.execute(
+                    "UPDATE jobs SET status='Running',progress=0.25 WHERE id=?", (job_id,)
                 )
+            result = await asyncio.wait_for(
+                ollama.chat_completion({**payload, "model": requested_model}),
+                timeout=settings.inference_timeout_seconds,
+            )
         usage = result.get("usage") if isinstance(result.get("usage"), dict) else {}
         metadata = {
             "usage": usage,
@@ -1005,15 +1114,11 @@ async def _run_job(
         _JOB_PAYLOADS.pop(job_id, None)
 
 
-@app.get("/api/v1/jobs/{job_id}")
-async def get_job(job_id: str, principal: Principal = Depends(authenticate)):
-    with connect(db_path) as db:
-        row = db.execute(
-            "SELECT id,status,provider,model,application_id,owner_key_id,priority,job_type,created_at,started_at,completed_at,progress,error_code,retry_count,result_metadata FROM jobs WHERE id=?",
-            (job_id,),
-        ).fetchone()
+def _authorize_job(row, principal: Principal) -> None:
     if not row:
         raise HTTPException(404, "Job not found")
+    if row["job_type"] == "image_generation" and not ({"admin", "image:generate"} & principal.scopes):
+        raise HTTPException(403, "Image generation permission required")
     if (
         row["application_id"]
         and row["application_id"] != principal.application_id
@@ -1021,11 +1126,22 @@ async def get_job(job_id: str, principal: Principal = Depends(authenticate)):
     ):
         raise HTTPException(403, "Job belongs to another application")
     if (
-        row["owner_key_id"]
+        row["job_type"] != "image_generation"
+        and row["owner_key_id"]
         and row["owner_key_id"] != principal.id
         and "admin" not in principal.scopes
     ):
         raise HTTPException(403, "Job belongs to another API key")
+
+
+@app.get("/api/v1/jobs/{job_id}")
+async def get_job(job_id: str, principal: Principal = Depends(authenticate)):
+    with connect(db_path) as db:
+        row = db.execute(
+            "SELECT id,status,provider,model,application_id,owner_key_id,priority,job_type,created_at,started_at,completed_at,progress,error_code,retry_count,result_metadata,provider_reference,cancel_requested,provider_unconfirmed FROM jobs WHERE id=?",
+            (job_id,),
+        ).fetchone()
+    _authorize_job(row, principal)
     return dict(row)
 
 
@@ -1033,35 +1149,410 @@ async def get_job(job_id: str, principal: Principal = Depends(authenticate)):
 async def cancel_job(job_id: str, principal: Principal = Depends(authenticate)):
     with connect(db_path) as db:
         row = db.execute(
-            "SELECT application_id,owner_key_id,status FROM jobs WHERE id=?", (job_id,)
+            "SELECT application_id,owner_key_id,status,job_type FROM jobs WHERE id=?", (job_id,)
         ).fetchone()
-    if not row:
-        raise HTTPException(404, "Job not found")
-    if (
-        row["application_id"]
-        and row["application_id"] != principal.application_id
-        and "admin" not in principal.scopes
-    ):
-        raise HTTPException(403, "Job belongs to another application")
-    if (
-        row["owner_key_id"]
-        and row["owner_key_id"] != principal.id
-        and "admin" not in principal.scopes
-    ):
-        raise HTTPException(403, "Job belongs to another API key")
-    task = _JOB_TASKS.get(job_id)
-    if task and not task.done():
-        task.cancel()
-        return {"id": job_id, "status": "cancellation_requested"}
-    if row["status"] in {"Pending", "Waiting for resources"}:
+    _authorize_job(row, principal)
+    if row["status"] == "Pending":
         _JOB_PAYLOADS.pop(job_id, None)
         with connect(db_path) as db:
             db.execute(
-                "UPDATE jobs SET status='Cancelled',completed_at=CURRENT_TIMESTAMP,error_code='cancelled' WHERE id=?",
+                """UPDATE jobs SET status='Cancelled',cancel_requested=1,
+                completed_at=CURRENT_TIMESTAMP,error_code='cancelled' WHERE id=? AND status='Pending'""",
                 (job_id,),
             )
         return {"id": job_id, "status": "Cancelled"}
+    task = _JOB_TASKS.get(job_id)
+    if task and not task.done():
+        with connect(db_path) as db:
+            changed = db.execute(
+                "UPDATE jobs SET cancel_requested=1 WHERE id=? AND cancel_requested=0", (job_id,)
+            ).rowcount
+        if changed:
+            task.cancel()
+        return {"id": job_id, "status": "cancellation_requested"}
     raise HTTPException(409, "Job can no longer be cancelled")
+
+
+def _comfyui(endpoint: str | None = None) -> ComfyUIProvider:
+    try:
+        return ComfyUIProvider(endpoint or settings.comfyui_url)
+    except ValueError as exc:
+        raise ProviderError("invalid_provider_endpoint", str(exc), 503) from exc
+
+
+async def _image_provider_status():
+    try:
+        status = await _comfyui().status()
+    except ProviderError:
+        return {"id": "comfyui", "provider": "comfyui", "status": "unavailable",
+                "models": [], "checkpoints": None, "capabilities": []}
+    status["provider"] = "comfyui"
+    status["experimental"] = True
+    status["capabilities"] = ["image_generation"] if settings.image_generation_enabled else []
+    with connect(db_path) as db:
+        running = {
+            row["model"] for row in db.execute(
+                "SELECT model FROM jobs WHERE provider='comfyui' AND status='Running'"
+            )
+        }
+    status["models"] = []
+    for checkpoint in status["checkpoints"]:
+        supported = checkpoint in settings.comfyui_sd15_checkpoints
+        model_status = "installed"
+        if checkpoint in running:
+            model_status = "running"
+        elif supported and settings.image_generation_enabled and status["metadata_disabled"]:
+            model_status = "available"
+        status["models"].append({
+            "id": checkpoint, "owned_by": "comfyui", "object": "model", "status": model_status,
+            "capabilities": ["image_generation"] if supported else [],
+        })
+    return status
+
+
+async def _image_principal(principal: Principal = Depends(authenticate)) -> Principal:
+    if not principal.application_id or "image:generate" not in principal.scopes:
+        raise HTTPException(403, "An application key with image:generate scope is required")
+    return principal
+
+
+def _clear_image_fence(job_id: str) -> None:
+    with connect(db_path) as db:
+        db.execute("UPDATE jobs SET provider_unconfirmed=0 WHERE id=?", (job_id,))
+
+
+async def _reconcile_images() -> None:
+    with connect(db_path) as db:
+        rows = db.execute(
+            "SELECT id,provider_reference,provider_endpoint FROM jobs WHERE provider_unconfirmed=1"
+        ).fetchall()
+    for row in rows:
+        try:
+            terminal = (
+                await _comfyui(row["provider_endpoint"]).history(row["provider_reference"])
+                if row["provider_endpoint"] and row["provider_reference"] else None
+            )
+        except ProviderError:
+            terminal = None
+        if terminal is None:
+            raise SchedulerError("provider_reconciliation_required", "Previous image job is not confirmed stopped")
+        _clear_image_fence(row["id"])
+
+
+class ImageFenceRecoveryRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    confirm_job_id: str = Field(pattern=r"^job_[0-9a-f]{32}$")
+    evidence: Literal["original_provider_process_stopped"]
+
+
+@app.get("/api/v1/admin/image-fences")
+async def image_fences(_: Principal = Depends(require_admin)):
+    with connect(db_path) as db:
+        pending = db.execute("""
+            SELECT id,status,provider_reference,provider_endpoint,error_code FROM jobs
+            WHERE provider_unconfirmed=1 ORDER BY created_at
+        """).fetchall()
+        recovered = db.execute("""
+            SELECT * FROM image_fence_recoveries ORDER BY recovered_at DESC LIMIT 100
+        """).fetchall()
+    return {"data": [dict(row) for row in pending], "recoveries": [dict(row) for row in recovered]}
+
+
+@app.post("/api/v1/admin/image-fences/{job_id}/recover")
+async def recover_image_fence(
+    job_id: str, body: ImageFenceRecoveryRequest, principal: Principal = Depends(require_admin)
+):
+    if body.confirm_job_id != job_id:
+        raise HTTPException(422, "Confirmation must match the fenced job ID")
+    try:
+        async with asyncio.timeout(10), scheduler.maintenance():
+            with connect(db_path) as db:
+                row = db.execute("""
+                    SELECT status,provider_reference,provider_endpoint FROM jobs
+                    WHERE id=? AND job_type='image_generation' AND provider_unconfirmed=1
+                """, (job_id,)).fetchone()
+            if row is None:
+                raise HTTPException(404, "No unresolved image fence for this job")
+            if row["status"] not in {"Failed", "Cancelled", "Interrupted"}:
+                raise HTTPException(409, "The Gateway job is still active")
+            if not row["provider_endpoint"]:
+                raise HTTPException(409, "The original provider endpoint is missing")
+            provider = _comfyui(row["provider_endpoint"])
+            if any((await provider.queue_snapshot()).values()):
+                raise HTTPException(409, "The original provider endpoint must report an empty queue")
+            with connect(db_path) as db:
+                db.execute("""
+                    INSERT INTO image_fence_recoveries(job_id,provider_reference,provider_endpoint,actor_id,evidence)
+                    VALUES(?,?,?,?,?)
+                """, (job_id, row["provider_reference"], row["provider_endpoint"], principal.id,
+                      body.evidence + ":empty_queue_verified"))
+                db.execute("UPDATE jobs SET provider_unconfirmed=0 WHERE id=?", (job_id,))
+    except TimeoutError as exc:
+        raise HTTPException(503, "Timed out obtaining the recovery lock or checking the provider") from exc
+    return {"id": job_id, "recovered": True}
+
+
+scheduler.reconcile = _reconcile_images
+
+
+async def _prepare_image(body: ImageRequest):
+    if not settings.image_generation_enabled:
+        raise HTTPException(503, "Experimental image generation is disabled")
+    if body.width * body.height > settings.image_max_pixels or body.batch_size > settings.image_max_batch:
+        raise HTTPException(422, "Image resolution or batch exceeds the configured policy")
+    with connect(db_path) as db:
+        alias = db.execute(
+            "SELECT native_model FROM aliases WHERE alias=? AND provider='comfyui'", (body.model,)
+        ).fetchone()
+    checkpoint = alias["native_model"] if alias else body.model
+    provider = _comfyui()
+    status = await provider.status()
+    if not status["metadata_disabled"]:
+        raise HTTPException(503, "Start ComfyUI with --disable-metadata")
+    if checkpoint not in status["checkpoints"]:
+        raise HTTPException(404, "Checkpoint is not installed")
+    if checkpoint not in settings.comfyui_sd15_checkpoints:
+        raise HTTPException(422, "Checkpoint is not configured as SD 1.5 compatible")
+    return provider, checkpoint
+
+
+def _image_status(job_id: str, status: str, error: str | None = None):
+    with connect(db_path) as db:
+        db.execute(
+            "UPDATE jobs SET status=?,error_code=?,completed_at=CURRENT_TIMESTAMP WHERE id=?",
+            (status, error, job_id),
+        )
+
+
+def _save_images(job_id, principal, model, reference, body, images):
+    root = asset_root(settings.data_dir, settings.image_asset_dir)
+    files = []
+    try:
+        with connect(db_path) as db:
+            ids = []
+            for content in images:
+                asset_id = "asset_" + uuid.uuid4().hex
+                filename = asset_id + ".png"
+                files.append(write_asset(root, filename, content))
+                ids.append(asset_id)
+                db.execute(
+                    """INSERT INTO generated_assets
+                    (id,application_id,job_id,model,relative_path,mime_type,width,height,size_bytes,provider,provider_reference)
+                    VALUES(?,?,?,?,?,'image/png',?,?,?,'comfyui',?)""",
+                    (asset_id, principal.application_id, job_id, model, filename,
+                     body.width, body.height, len(content), reference),
+                )
+            db.execute(
+                """UPDATE jobs SET status='Completed',progress=1,completed_at=CURRENT_TIMESTAMP,
+                result_metadata=? WHERE id=?""",
+                (json.dumps({"asset_ids": ids}), job_id),
+            )
+    except BaseException:
+        for path in files:
+            delete_asset_file(root, path.name)
+        raise
+
+
+async def _collect_images(job_id, principal, provider, checkpoint, body, deadline):
+    reference = str(uuid.uuid4())
+    seed = body.seed if body.seed is not None else secrets.randbits(64)
+    graph = workflow(checkpoint, body, seed, reference)
+
+    def progress(value):
+        with connect(db_path) as db:
+            db.execute("UPDATE jobs SET progress=max(progress,?) WHERE id=?", (value, job_id))
+
+    ready = asyncio.Event()
+    events = asyncio.create_task(provider.progress(reference, ready, progress))
+    submitted = False
+    try:
+        async with asyncio.timeout(settings.image_timeout_seconds):
+            try:
+                async with asyncio.timeout_at(deadline):
+                    await ready.wait()
+            except TimeoutError as exc:
+                raise SchedulerError("scheduler_queue_timeout", "Image submission exceeded the queue deadline") from exc
+            if asyncio.get_running_loop().time() >= deadline:
+                raise SchedulerError("scheduler_queue_timeout", "Image submission exceeded the queue deadline")
+            _check_queued_key(principal, "image:generate")
+            with connect(db_path) as db:
+                db.execute(
+                    """UPDATE jobs SET status='Running',progress=0.25,provider_reference=?,
+                    provider_endpoint=?,provider_unconfirmed=1 WHERE id=?""",
+                    (reference, provider.endpoint, job_id),
+                )
+            submitted = True
+            try:
+                await provider.submit(reference, graph)
+            except ProviderError as exc:
+                if exc.code == "workflow_rejected":
+                    _clear_image_fence(job_id)
+                raise
+            while (entry := await provider.history(reference)) is None:
+                await asyncio.sleep(0.2)
+            _clear_image_fence(job_id)
+            submitted = False
+            if entry["status"]["status_str"] != "success":
+                raise ProviderError("image_execution_failed", "ComfyUI reported a failed job")
+            outputs = entry.get("outputs")
+            output = outputs.get("7") if isinstance(outputs, dict) else None
+            images = output.get("images") if isinstance(output, dict) else None
+            if not isinstance(images, list) or len(images) != body.batch_size:
+                raise ProviderError("invalid_image_output", "Unexpected ComfyUI output count")
+            return reference, [
+                clean_png(await provider.output(reference, image, settings.image_max_output_bytes),
+                          body.width, body.height)
+                for image in images
+            ]
+    except (asyncio.CancelledError, TimeoutError):
+        if submitted:
+            try:
+                async with asyncio.timeout(5):
+                    if await provider.cancel_pending(reference) or await provider.history(reference):
+                        _clear_image_fence(job_id)
+            except (ProviderError, TimeoutError):
+                pass
+        raise
+    finally:
+        events.cancel()
+        await asyncio.gather(events, return_exceptions=True)
+
+
+async def _run_image_job(job_id, principal, provider, checkpoint, body, deadline):
+    try:
+        with connect(db_path) as db:
+            claimed = db.execute(
+                """UPDATE jobs SET status='Waiting for resources',started_at=CURRENT_TIMESTAMP,
+                progress=0.1 WHERE id=? AND status='Pending'""",
+                (job_id,),
+            ).rowcount
+        if not claimed:
+            return
+        if asyncio.get_running_loop().time() >= deadline:
+            raise SchedulerError("scheduler_queue_timeout", "Image job expired in the queue")
+        _check_queued_key(principal, "image:generate")
+        profile = ResourceScheduler.image_profile(body.width, body.height, body.batch_size)
+        async with AsyncExitStack() as resources:
+            try:
+                async with asyncio.timeout_at(deadline):
+                    await resources.enter_async_context(limiter.request(principal, wait=True, charge=False))
+            except TimeoutError as exc:
+                raise SchedulerError("scheduler_queue_timeout", "Image job timed out in the queue") from exc
+            await resources.enter_async_context(scheduler.reserve(job_id, profile, False, deadline=deadline))
+            try:
+                async with asyncio.timeout_at(deadline):
+                    fresh_status = await provider.status()
+            except TimeoutError as exc:
+                raise SchedulerError("scheduler_queue_timeout", "Image provider check exceeded the queue deadline") from exc
+            if not fresh_status["metadata_disabled"]:
+                raise ProviderError("provider_metadata_enabled", "Start ComfyUI with --disable-metadata", 503)
+            if checkpoint not in fresh_status["checkpoints"]:
+                raise ProviderError("model_not_found", "Checkpoint is no longer installed", 404)
+            _check_queued_key(principal, "image:generate")
+            reference, images = await _collect_images(job_id, principal, provider, checkpoint, body, deadline)
+            _save_images(job_id, principal, body.model, reference, body, images)
+    except asyncio.CancelledError:
+        _image_status(job_id, "Interrupted" if _SHUTTING_DOWN else "Cancelled",
+                      "gateway_shutdown" if _SHUTTING_DOWN else "cancelled")
+        raise
+    except TimeoutError:
+        _image_status(job_id, "Failed", "image_timeout")
+    except (ProviderError, SchedulerError) as exc:
+        _image_status(job_id, "Failed", exc.code)
+    except HTTPException:
+        _image_status(job_id, "Failed", "image_rate_limited")
+    except Exception:
+        _image_status(job_id, "Failed", "image_generation_failed")
+    finally:
+        _JOB_TASKS.pop(job_id, None)
+        _JOB_PAYLOADS.pop(job_id, None)
+
+
+async def _enqueue_image(body, principal):
+    provider, checkpoint = await _prepare_image(body)
+    job_id = "job_" + uuid.uuid4().hex
+    configuration = body.model_dump(exclude={"prompt", "negative_prompt"})
+    configuration["checkpoint"] = checkpoint
+    with connect(db_path) as db:
+        if _JOB_QUEUE.full():
+            raise HTTPException(429, "Job queue is full")
+        db.execute(
+            """INSERT INTO jobs(id,status,provider,model,application_id,priority,job_type,
+            progress,owner_key_id,details) VALUES(?,'Pending','comfyui',?,?,?,
+            'image_generation',0,?,?)""",
+            (job_id, body.model, principal.application_id, body.priority,
+             principal.id, json.dumps(configuration)),
+        )
+    deadline = asyncio.get_running_loop().time() + settings.queue_timeout_seconds
+    _JOB_PAYLOADS[job_id] = {
+        "principal": principal, "image": (provider, checkpoint, body, deadline)
+    }
+    _JOB_QUEUE.put_nowait((-body.priority, next(_JOB_SEQUENCE), job_id))
+    return job_id
+
+
+@app.post("/api/v1/images/jobs", status_code=202)
+async def create_image_job(body: ImageRequest, principal: Principal = Depends(_image_principal)):
+    await limiter.consume(principal)
+    job_id = await _enqueue_image(body, principal)
+    return {"id": job_id, "status": "Pending", "model": body.model}
+
+
+@app.post("/v1/images/generations")
+async def generate_image(body: OpenAIImageRequest, request: Request,
+                         principal: Principal = Depends(_image_principal)):
+    await limiter.consume(principal)
+    width, height = map(int, body.size.split("x"))
+    try:
+        options = ImageRequest(
+            model=body.model, prompt=body.prompt, width=width, height=height, batch_size=body.n
+        )
+    except ValidationError as exc:
+        raise HTTPException(422, "Unsupported image size") from exc
+    job_id = await _enqueue_image(options, principal)
+    try:
+        async with asyncio.timeout(settings.image_timeout_seconds + settings.queue_timeout_seconds):
+            while True:
+                if await request.is_disconnected():
+                    raise asyncio.CancelledError
+                with connect(db_path) as db:
+                    row = db.execute(
+                        "SELECT status,result_metadata,error_code FROM jobs WHERE id=?", (job_id,)
+                    ).fetchone()
+                if row["status"] == "Completed":
+                    break
+                if row["status"] in {"Failed", "Cancelled", "Interrupted"}:
+                    code = row["error_code"] or "image_failed"
+                    status = 504 if code == "image_timeout" else 502
+                    raise ProviderError(code, "Image generation failed", status)
+                await asyncio.sleep(0.1)
+    except (TimeoutError, asyncio.CancelledError) as exc:
+        try:
+            await cancel_job(job_id, principal)
+        except HTTPException:
+            pass
+        if isinstance(exc, TimeoutError):
+            raise ProviderError("image_timeout", "Image generation timed out", 504) from exc
+        raise
+    root = asset_root(settings.data_dir, settings.image_asset_dir)
+    data = []
+    with connect(db_path) as db:
+        for asset_id in json.loads(row["result_metadata"])["asset_ids"]:
+            asset = db.execute(
+                "SELECT relative_path,size_bytes FROM generated_assets WHERE id=? AND job_id=?",
+                (asset_id, job_id),
+            ).fetchone()
+            if asset is None:
+                raise ProviderError("asset_unavailable", "Generated asset is unavailable")
+            try:
+                content = read_asset(root, asset["relative_path"], asset["size_bytes"])
+            except (OSError, ValueError) as exc:
+                raise ProviderError("asset_unavailable", "Generated asset is unavailable") from exc
+            data.append({"b64_json": base64.b64encode(content).decode("ascii")})
+    return JSONResponse(
+        {"created": int(time.time()), "data": data}, headers={"Cache-Control": "no-store"}
+    )
 
 
 @app.get("/api/v1/metrics")

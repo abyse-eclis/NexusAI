@@ -149,3 +149,80 @@ async def test_cancelled_request_releases_gpu_reservation(monkeypatch):
     assert scheduler.waiting_count == 0
     async with scheduler.reserve("after-cancel", MODEL, loaded=True):
         assert scheduler.active_count == 1
+
+
+def test_four_gib_image_admission_uses_cold_budget_even_with_unknown_cache(monkeypatch):
+    mib = 1024**2
+    gpu = {"status": "available", "memory_total_bytes": 4096 * mib,
+           "memory_free_bytes": 3328 * mib}
+    monkeypatch.setattr("nexusai.scheduler.live_metrics", lambda: {
+        "memory": {"available_bytes": 12 * 1024**3}, "gpus": [gpu],
+    })
+    scheduler = ResourceScheduler()
+    profile = scheduler.image_profile(512, 512, 1)
+    first = scheduler.evaluate(profile, loaded=False)
+    assert first.allowed and first.estimated_total_vram_bytes == 2560 * mib
+    assert first.estimated_vram_bytes == first.estimated_total_vram_bytes
+    # The busy VRAM can be Ollama, ComfyUI cache, or an unrelated application.
+    gpu["memory_free_bytes"] -= mib
+    repeated = scheduler.evaluate(profile, loaded=True)
+    assert repeated.reason == "insufficient_vram"
+    assert repeated.estimated_vram_bytes == first.estimated_vram_bytes
+    assert scheduler.evaluate(scheduler.image_profile(256, 256, 1), False).allowed
+    warm_text = scheduler.evaluate(MODEL, loaded=True)
+    assert warm_text.estimated_total_vram_bytes > warm_text.estimated_vram_bytes
+
+
+async def test_reservation_rechecks_residency_and_enforces_probe_deadline(monkeypatch):
+    from nexusai.scheduler import SchedulerError
+
+    monkeypatch.setattr("nexusai.scheduler.live_metrics", lambda: {
+        "memory": {"available_bytes": 12 * 1024**3},
+        "gpus": [{"status": "available", "memory_total_bytes": 4 * 1024**3,
+                  "memory_free_bytes": 2 * 1024**3}],
+    })
+    scheduler = ResourceScheduler(queue_timeout_seconds=0.1)
+    present = False
+
+    async def refresh():
+        return present
+
+    with pytest.raises(SchedulerError, match="unavailable") as denied:
+        async with scheduler.reserve("stale-cache", MODEL, True, refresh_loaded=refresh):
+            pytest.fail("a stale cache hint must not allow a job")
+    assert denied.value.code == "insufficient_vram"
+    present = True
+    async with scheduler.reserve("currently-loaded", MODEL, False, refresh_loaded=refresh):
+        assert scheduler.active_count == 1
+
+    async def slow():
+        await asyncio.Event().wait()
+
+    with pytest.raises(SchedulerError) as expired:
+        async with scheduler.reserve("slow-probe", MODEL, False, refresh_loaded=slow):
+            pytest.fail("a slow status check must not extend the queue deadline")
+    assert expired.value.code == "scheduler_queue_timeout"
+    assert scheduler.active_count == scheduler.waiting_count == 0
+
+
+async def test_ollama_cache_credit_requires_confirmed_local_full_residency():
+    import httpx
+
+    from nexusai.providers.ollama import OllamaProvider
+
+    def snapshot(request):
+        assert request.url.path == "/api/ps" and request.method == "GET"
+        return httpx.Response(200, json={"models": [
+            {"name": "resident", "size": 100, "size_vram": 100},
+            {"name": "partial", "size": 100, "size_vram": 10},
+            {"name": "unknown", "size": 100},
+        ]})
+
+    transport = httpx.MockTransport(snapshot)
+    local = OllamaProvider("http://127.0.0.1:11434", transport=transport)
+    assert await local.model_resident("resident")
+    assert not await local.model_resident("partial")
+    assert not await local.model_resident("unknown")
+    assert not await local.model_resident("different")
+    remote = OllamaProvider("http://example.invalid:11434", transport=transport)
+    assert not await remote.model_resident("resident")
