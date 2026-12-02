@@ -5,6 +5,7 @@ import json
 import time
 from collections.abc import AsyncIterator
 from typing import Any
+from urllib.parse import urlsplit
 
 import httpx
 
@@ -48,7 +49,10 @@ class OllamaProvider:
             ps = await self.get("/api/ps")
             models = tags.get("models", [])
             loaded = ps.get("models", [])
-            if not isinstance(models, list) or not isinstance(loaded, list):
+            if (
+                not isinstance(models, list) or not isinstance(loaded, list)
+                or not all(isinstance(model, dict) for model in (*models, *loaded))
+            ):
                 raise ProviderError(
                     "provider_invalid_response", "Ollama returned invalid model registry data"
                 )
@@ -77,6 +81,24 @@ class OllamaProvider:
                 "loaded_models": [],
                 "capabilities": [],
             }
+
+    async def model_resident(self, model: str) -> bool:
+        """Use Ollama's current /api/ps placement as an estimate input, never as ownership."""
+        if urlsplit(self.base_url).hostname not in {"127.0.0.1", "::1"}:
+            return False
+        try:
+            result = await self.get("/api/ps")
+        except ProviderError:
+            return False
+        rows = result.get("models") if isinstance(result, dict) else None
+        if not isinstance(rows, list):
+            return False
+        return any(
+            isinstance(row, dict) and (row.get("name") or row.get("model")) == model
+            and type(row.get("size")) is int and type(row.get("size_vram")) is int
+            and 0 < row["size"] <= row["size_vram"]
+            for row in rows
+        )
 
     async def chat_completion(self, payload: dict[str, Any]) -> dict[str, Any]:
         if isinstance(payload.get("think"), bool):

@@ -78,3 +78,21 @@ def test_v7_assets_and_text_jobs_survive_image_migration(tmp_path):
         assert job["job_type"] == "text_inference" and job["status"] == "Completed"
         assert job["provider_reference"] is None and job["provider_unconfirmed"] == 0
         assert asset["relative_path"] == "existing.png" and asset["provider"] is None
+
+
+def test_v8_pending_fence_survives_recovery_audit_migration(tmp_path):
+    path = tmp_path / "v8.sqlite3"
+    initialize(path)
+    with connect(path) as db:
+        db.execute("DROP TABLE image_fence_recoveries")
+        db.execute("DELETE FROM schema_migrations WHERE version=9")
+        db.execute("""
+            INSERT INTO jobs(id,status,job_type,provider_reference,provider_endpoint,provider_unconfirmed)
+            VALUES('old','Interrupted','image_generation','comfy-ref','http://127.0.0.1:8188',1)
+        """)
+    initialize(path)
+    initialize(path)
+    with connect(path) as db:
+        assert db.execute("SELECT provider_unconfirmed FROM jobs WHERE id='old'").fetchone()[0] == 1
+        assert db.execute("SELECT count(*) FROM image_fence_recoveries").fetchone()[0] == 0
+        assert db.execute("PRAGMA integrity_check").fetchone()[0] == "ok"

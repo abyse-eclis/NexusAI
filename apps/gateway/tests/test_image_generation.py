@@ -77,6 +77,8 @@ class MockComfy:
         self.output_name = None
         self.output_padding = 0
         self.metadata_disabled = True
+        self.start_during_delete = False
+        self.queue_offline = False
         self.graph = None
         app = self.app
         app.get("/system_stats")(self.stats)
@@ -131,6 +133,8 @@ class MockComfy:
         }}
 
     async def queue(self):
+        if self.queue_offline:
+            return Response(status_code=503)
         return {
             "queue_running": [[0, ref] for ref, state in self.states.items() if state == "running"],
             "queue_pending": [[0, ref] for ref, state in self.states.items() if state == "queued"],
@@ -141,7 +145,10 @@ class MockComfy:
         assert set(body) == {"delete"}
         for ref in body["delete"]:
             if self.states[ref] == "queued":
-                del self.states[ref]
+                if self.start_during_delete:
+                    self.states[ref] = "running"
+                else:
+                    del self.states[ref]
         return Response()
 
     def filename(self, reference):
@@ -335,10 +342,11 @@ async def test_cross_provider_jobs_share_queue_and_reservation(image_env, monkey
         assert (await client.get("/api/v1/assets", headers=auth)).json()["data"]
 
 
-@pytest.mark.parametrize("mode", ["queued", "running"])
+@pytest.mark.parametrize("mode", ["queued", "running", "starts_during_delete"])
 async def test_cancel_is_scoped_and_uncertain_execution_fences_scheduler(image_env, mode):
     mock, _ = image_env
-    mock.submit_state = mode
+    mock.start_during_delete = mode == "starts_during_delete"
+    mock.submit_state = "queued" if mock.start_during_delete else mode
     async with gateway() as client:
         auth, _ = await key(client, "owner")
         job_id = await submit(client, auth)
@@ -347,8 +355,8 @@ async def test_cancel_is_scoped_and_uncertain_execution_fences_scheduler(image_e
         assert (await client.post(f"/api/v1/jobs/{job_id}/cancel", headers=auth)).status_code == 200
         final = await job(client, auth, job_id, terminal)
         assert final["status"] == "Cancelled" and final["cancel_requested"]
-        assert final["provider_unconfirmed"] == int(mode == "running")
-        if mode == "running":
+        assert final["provider_unconfirmed"] == int(mode != "queued")
+        if mode != "queued":
             blocked = await submit(client, auth)
             assert (await job(client, auth, blocked, terminal))["error_code"] == "provider_reconciliation_required"
             mock.states[reference] = "error"
@@ -513,3 +521,165 @@ async def test_provider_request_timeout_and_redirect_rejection():
         ready = asyncio.Event()
         await asyncio.wait_for(provider.progress("test", ready, lambda value: None), 3)
         assert ready.is_set() and redirected.is_set() and not followed.is_set()
+
+
+async def test_model_discovery_is_scope_and_provider_isolated(image_env, monkeypatch):
+    async with gateway() as client:
+        image, _ = await key(client, "image-models")
+        text, _ = await key(client, "text-models", "inference")
+        for alias, model, provider in [
+            ("local-img", MODEL_NAME, "comfyui"),
+            ("local-txt", MODEL["id"], "ollama"),
+        ]:
+            assert (await client.post("/api/v1/aliases", headers=ADMIN, json={
+                "alias": alias, "model": model, "provider": provider,
+            })).status_code == 201
+
+        async def models(auth):
+            response = await client.get("/v1/models", headers=auth)
+            assert response.status_code == 200
+            return {item["id"] for item in response.json()["data"]}
+
+        assert await models(text) == {MODEL["id"], "local-txt"}
+        assert await models(image) == {MODEL_NAME, "local-img"}
+        assert (await client.post("/v1/chat/completions", headers=image, json={
+            "model": MODEL["id"], "messages": [{"role": "user", "content": "test"}],
+        })).status_code == 403
+        assert (await client.post("/v1/images/generations", headers=text, json={
+            "model": MODEL_NAME, "prompt": "test",
+        })).status_code == 403
+        status = api.ollama.status
+
+        async def offline():
+            return {"id": "ollama-local", "status": "disconnected"}
+
+        monkeypatch.setattr(api.ollama, "status", offline)
+        assert await models(image) == {MODEL_NAME, "local-img"}
+        assert await models(ADMIN) == {MODEL_NAME, "local-img"}
+        monkeypatch.setattr(api.ollama, "status", status)
+        monkeypatch.setattr(api.settings, "comfyui_url", "http://127.0.0.1:1")
+        assert await models(ADMIN) == {MODEL["id"], "local-txt"}
+        assert await models(image) == set()
+
+
+async def test_admin_recovers_lost_history_with_evidence_and_persistent_audit(image_env):
+    mock, _ = image_env
+    mock.submit_state = "running"
+    async with gateway() as client:
+        auth, _ = await key(client, "recover-owner")
+        job_id = await submit(client, auth)
+        running = await job(client, auth, job_id, lambda entry: entry["progress"] > 0.4)
+        ref = running["provider_reference"]
+        assert (await client.post(f"/api/v1/jobs/{job_id}/cancel", headers=auth)).status_code == 200
+        await job(client, auth, job_id, terminal)
+        route = f"/api/v1/admin/image-fences/{job_id}/recover"
+        evidence = {"confirm_job_id": job_id, "evidence": "original_provider_process_stopped"}
+        assert (await client.post(route, headers=auth, json=evidence)).status_code == 403
+        assert (await client.post(route, headers=ADMIN, json=evidence | {
+            "confirm_job_id": "job_" + "0" * 32,
+        })).status_code == 422
+        assert (await client.post(route, headers=ADMIN, json=evidence)).status_code == 409
+        mock.states.clear()  # Original process stopped. Restart lost both queue and history.
+        mock.queue_offline = True
+        assert (await client.post(route, headers=ADMIN, json=evidence)).status_code == 503
+        assert (await client.get("/api/v1/admin/image-fences", headers=ADMIN)).json()["data"]
+        mock.queue_offline = False
+        assert (await client.post(route, headers=ADMIN, json=evidence)).status_code == 200
+        assert (await client.post(route, headers=ADMIN, json=evidence)).status_code == 404
+        result = (await client.get("/api/v1/admin/image-fences", headers=ADMIN)).json()
+        assert result["data"] == []
+        recovered, = result["recoveries"]
+        assert recovered["actor_id"] == "bootstrap-admin" and recovered["provider_reference"] == ref
+        assert recovered["recovered_at"] and recovered["evidence"].endswith("empty_queue_verified")
+        mock.submit_state = "done"
+        next_id = await submit(client, auth)
+        assert (await job(client, auth, next_id, terminal))["status"] == "Completed"
+        initialize(api.db_path)
+        with connect(api.db_path) as db:
+            assert db.execute("SELECT count(*) FROM image_fence_recoveries").fetchone()[0] == 1
+
+
+@pytest.mark.parametrize("invalidate", ["revoke", "expire", "deadline"])
+async def test_image_text_image_queue_revalidates_credentials_and_deadlines(image_env, invalidate):
+    mock, _ = image_env
+    mock.submit_state = "running"
+    async with gateway() as client:
+        owner, _ = await key(client, "first")
+        queued_key, _ = await key(client, "queued")
+        first = await submit(client, owner)
+        running = await job(client, owner, first, lambda entry: entry["progress"] > 0.4)
+        response = await client.post("/api/v1/jobs", headers=INFERENCE, json={
+            "model": MODEL["id"], "messages": [{"role": "user", "content": "queued text"}],
+        })
+        assert response.status_code == 202
+        text = response.json()["id"]
+        pending = await submit(client, queued_key)
+        with connect(api.db_path) as db:
+            owner_id = db.execute("SELECT owner_key_id FROM jobs WHERE id=?", (pending,)).fetchone()[0]
+            if invalidate == "revoke":
+                db.execute("UPDATE api_keys SET revoked=1 WHERE id=?", (owner_id,))
+            elif invalidate == "expire":
+                db.execute("UPDATE api_keys SET expires_at='2000-01-01T00:00:00Z' WHERE id=?", (owner_id,))
+            else:
+                provider, model, body, _ = api._JOB_PAYLOADS[pending]["image"]
+                api._JOB_PAYLOADS[pending]["image"] = (provider, model, body, 0.0)
+        mock.states[running["provider_reference"]] = "done"
+        assert (await job(client, owner, first, terminal))["status"] == "Completed"
+        assert (await job(client, INFERENCE, text, terminal))["status"] == "Completed"
+        expected = "scheduler_queue_timeout" if invalidate == "deadline" else "job_authorization_expired"
+        assert (await job(client, ADMIN, pending, terminal))["error_code"] == expected
+        assert len(mock.references) == 1
+        mock.submit_state = "done"
+        last = await submit(client, owner)
+        assert (await job(client, owner, last, terminal))["status"] == "Completed"
+        assert api.scheduler.active_count == api.scheduler.waiting_count == 0
+
+
+async def test_malformed_comfy_responses_are_not_confirmation():
+    from nexusai.providers.comfyui import ComfyUIProvider
+    from nexusai.providers.ollama import ProviderError
+
+    reference = "synthetic"
+    replies = [
+        httpx.Response(400, json={"message": "proxy error"}),
+        httpx.Response(200, json={"prompt_id": "different-reference"}),
+        httpx.Response(200, json={reference: {"status": {"status_str": "success"}}}),
+        httpx.Response(200, json={"queue_running": [[0, None]], "queue_pending": []}),
+        httpx.Response(400, json={"error": {"type": "invalid_prompt"}, "node_errors": {}}),
+    ]
+    provider = ComfyUIProvider("http://127.0.0.1:8188", httpx.MockTransport(lambda _: replies.pop(0)))
+    for action, code in [
+        (provider.submit(reference, {}), "provider_unavailable"),
+        (provider.submit(reference, {}), "provider_reference_unknown"),
+        (provider.history(reference), "provider_response_invalid"),
+        (provider.queue_snapshot(), "provider_response_invalid"),
+        (provider.submit(reference, {}), "workflow_rejected"),
+    ]:
+        with pytest.raises(ProviderError) as exc:
+            await action
+        assert exc.value.code == code
+
+
+def test_asset_batch_failure_rolls_back_registry_and_files(tmp_path, monkeypatch):
+    from nexusai.auth import Principal
+    from nexusai.images import ImageRequest
+
+    initialize(api.db_path)
+    original = api.write_asset
+    writes = []
+
+    def fail_second_write(root, filename, content):
+        if writes:
+            raise OSError("synthetic disk write failure")
+        path = original(root, filename, content)
+        writes.append(path)
+        return path
+
+    monkeypatch.setattr(api, "write_asset", fail_second_write)
+    principal = Principal("key_synthetic", frozenset({"image:generate"}), "app_synthetic")
+    with pytest.raises(OSError, match="synthetic"):
+        api._save_images("job_synthetic", principal, MODEL_NAME, "provider-ref", ImageRequest(**IMAGE),
+                         [b"one", b"two"])
+    assert len(writes) == 1 and not writes[0].exists()
+    with connect(api.db_path) as db:
+        assert db.execute("SELECT count(*) FROM generated_assets").fetchone()[0] == 0

@@ -43,3 +43,7 @@ Width and height must each be multiples of 64 between 128 and 1024, with a confi
 States include Pending, Waiting for resources, Running, Completed, Failed, Cancelled and Interrupted. Prompts are in memory only. Jobs are never replayed after restart. Persisted data includes application ownership, checkpoint, sanitized options, progress, timestamps, provider state, result asset IDs and normalized errors. NexusAI validates PNGs and strips text and EXIF metadata before saving them. It never publishes on-disk paths in this API. Delete images through the asset API when no longer needed.
 
 Provider unavailable and feature-disabled responses use HTTP 503. Missing checkpoints return 404, permissions return 403, and unsupported requests return 422. Native failures expose stable codes including `image_timeout`, `image_execution_failed`, `provider_reconciliation_required` and `invalid_image_output`. An OpenAI-compatible execution timeout returns HTTP 504.
+
+## Model discovery
+
+`GET /v1/models` returns text models and aliases to keys with `inference`, and compatible installed image models and aliases to application keys with `image:generate` when the image feature is enabled. Keys with both scopes see both sets. Each provider is evaluated independently. Offline providers contribute no entries, and aliases appear only while their target is discoverable.

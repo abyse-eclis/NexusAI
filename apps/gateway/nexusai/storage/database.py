@@ -1,7 +1,7 @@
 import sqlite3
 from pathlib import Path
 
-LATEST_SCHEMA_VERSION = 8
+LATEST_SCHEMA_VERSION = 9
 
 
 def connect(path: Path) -> sqlite3.Connection:
@@ -143,3 +143,12 @@ def initialize(path: Path) -> None:
             _add_column(db, "generated_assets", "provider_reference", "TEXT")
             db.execute("UPDATE jobs SET job_type='text_inference' WHERE job_type='chat'")
             db.execute("INSERT INTO schema_migrations(version) VALUES(8)")
+
+        db.execute("""
+            CREATE TABLE IF NOT EXISTS image_fence_recoveries (
+                job_id TEXT PRIMARY KEY, provider_reference TEXT, provider_endpoint TEXT,
+                actor_id TEXT NOT NULL, evidence TEXT NOT NULL,
+                recovered_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+            )
+        """)
+        db.execute("INSERT OR IGNORE INTO schema_migrations(version) VALUES(9)")

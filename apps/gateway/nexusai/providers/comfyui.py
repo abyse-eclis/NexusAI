@@ -99,15 +99,24 @@ class ComfyUIProvider:
         try:
             async with asyncio.timeout(5), self.client() as client:
                 async with client.stream(method, path, **kwargs) as response:
-                    if method == "POST" and path == "/prompt" and response.status_code == 400:
-                        raise ProviderError("workflow_rejected", "ComfyUI rejected the workflow")
-                    response.raise_for_status()
+                    rejection = method == "POST" and path == "/prompt" and response.status_code == 400
+                    if not rejection:
+                        response.raise_for_status()
                     data = bytearray()
                     async for chunk in response.aiter_bytes(chunk_size=65536):
                         if len(data) + len(chunk) > 4 * 1024**2:
                             raise ProviderError("provider_response_invalid", "ComfyUI response exceeds limit")
                         data.extend(chunk)
-                    return json.loads(data) if data else None
+                    body = json.loads(data) if data else None
+                    if rejection:
+                        error = body.get("error") if isinstance(body, dict) else None
+                        if (
+                            isinstance(error, dict) and isinstance(error.get("type"), str)
+                            and isinstance(body.get("node_errors"), dict) and "prompt_id" not in body
+                        ):
+                            raise ProviderError("workflow_rejected", "ComfyUI rejected the workflow")
+                        response.raise_for_status()
+                    return body
         except (httpx.HTTPError, TimeoutError, ValueError) as exc:
             raise ProviderError("provider_unavailable", "ComfyUI request failed", 503) from exc
 
@@ -147,21 +156,34 @@ class ComfyUIProvider:
         if entry is None:
             return None
         status = entry.get("status") if isinstance(entry, dict) else None
-        if not isinstance(status, dict) or status.get("status_str") not in {"success", "error"}:
+        if (
+            not isinstance(status, dict)
+            or (status.get("status_str"), status.get("completed")) not in (
+                ("success", True), ("error", False),
+            )
+            or type(status.get("completed")) is not bool
+        ):
             raise ProviderError("provider_response_invalid", "Invalid ComfyUI job status")
         return entry
 
-    async def queue(self, reference):
+    async def queue_snapshot(self) -> dict[str, list[str]]:
         result = await self.request("GET", "/queue")
         if not isinstance(result, dict):
             raise ProviderError("provider_response_invalid", "Invalid ComfyUI queue")
+        snapshot = {}
         for key in ("queue_running", "queue_pending"):
             rows = result.get(key)
             if not isinstance(rows, list) or any(
-                not isinstance(row, list) or len(row) < 2 for row in rows
+                not isinstance(row, list) or len(row) < 2 or not isinstance(row[1], str)
+                for row in rows
             ):
                 raise ProviderError("provider_response_invalid", "Invalid ComfyUI queue")
-            if any(row[1] == reference for row in rows):
+            snapshot[key] = [row[1] for row in rows]
+        return snapshot
+
+    async def queue(self, reference):
+        for key, ids in (await self.queue_snapshot()).items():
+            if reference in ids:
                 return key
         return None
 

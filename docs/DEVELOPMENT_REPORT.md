@@ -218,3 +218,10 @@ See the [image API](guides/image-generation.md) and
 [local hardware acceptance checklist](guides/comfyui-provider.md). Real
 ComfyUI, GPU image generation, memory measurements, and image quality have
 not been verified in Round 3B.
+
+### Round 3B final hardening
+
+- Separate total VRAM estimates from additional reservation demand. Recheck Ollama residency at admission and conservatively budget ComfyUI requests without assuming cache ownership.
+- Add audited admin recovery for image fences after provider restart or missing history. Recovery requires an attestation that the original process stopped and verifies the original endpoint reports an empty queue.
+- Scope model discovery by provider and application permission. Recheck queued key authorization and deadlines, reject malformed provider confirmation, and retain asset records when deletion fails.
+- Real GPU admission, provider cache behavior and image quality remain pending the local hardware acceptance checklist.

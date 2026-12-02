@@ -76,14 +76,33 @@ def asset_path(root: Path, relative_path: str) -> Path:
 def write_asset(root: Path, name: str, data: bytes) -> Path:
     root.mkdir(parents=True, exist_ok=True, mode=0o700)
     path = asset_path(root, name)
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    dir_fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
-        with os.fdopen(fd, "wb") as file:
-            file.write(data)
-    except BaseException:
-        path.unlink(missing_ok=True)
-        raise
+        fd = os.open(path.name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=dir_fd)
+        try:
+            with os.fdopen(fd, "wb") as file:
+                file.write(data)
+        except BaseException:
+            os.unlink(path.name, dir_fd=dir_fd)
+            raise
+    finally:
+        os.close(dir_fd)
     return path
+
+
+def delete_asset_file(root: Path, filename: str) -> None:
+    path = asset_path(root, filename)
+    try:
+        dir_fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except FileNotFoundError:
+        return
+    try:
+        try:
+            os.unlink(path.name, dir_fd=dir_fd)
+        except FileNotFoundError:
+            pass
+    finally:
+        os.close(dir_fd)
 
 
 def read_asset(root: Path, filename: str, expected_bytes: int) -> bytes:
